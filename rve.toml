@@ -1,0 +1,63 @@
+# 自動読込: このファイルはアプリ直下に置いてください。
+# 優先順位: CLIで明示した値 > このファイル > 組み込み既定値
+# Windowsのパスは 'D:\videos' のようなシングルクォートが便利です。
+# パスの相対指定はこのファイルのフォルダが基準です。
+
+[output]
+# output = 'D:\enhanced'             # 単一動画なら出力ファイル、一括なら出力フォルダ
+overwrite = false
+batch_extension = "mkv"              # 一括出力: mkv / mp4 / mov / webm / avi
+video_encoder_preset = "libx264"
+crf = 18
+video_pixel_format = "yuv420p"
+audio_encoder_preset = "copy_audio"
+audio_bitrate = "192k"                # 音声を再エンコードするときに使用
+subtitle_encoder_preset = "copy_subtitle"
+merge_subtitles = true
+
+[render]
+# input = 'D:\videos'                # 単一動画または入力フォルダ
+recursive = false
+# start_time = 0.0
+# end_time = 10.0
+# denoise_model = "drunet"            # 名前を指定すると初回自動ダウンロード
+# upscale_model = "animejanai-v3"
+# interpolate_model = "rife-4.26"     # 使用時は倍率も2以上に設定
+interpolate_factor = 1.0
+extra_restoration_models = []         # 例: ["deh264"]
+tilesize = 0
+scene_detect_method = "pyscenedetect"
+scene_detect_threshold = 4.0
+# scene_detect_model = 'models\scene.pt'
+border_detect = false
+hdr_mode = false
+uhd_mode = false
+slomo_mode = false
+dynamic_scaled_optical_flow = false
+ensemble = false
+# override_upscale_scale = 2
+
+[rve]
+backend = "tensorrt"
+device = "auto"
+precision = "auto"
+pytorch_gpu_id = 0
+ncnn_gpu_id = 0
+models_dir = "models"
+# cwd = '.'                          # FFmpegログの保存先。既存のフォルダを指定
+tensorrt_opt_profile = 3
+tensorrt_dynamic_shapes = false
+benchmark = false
+output_to_mpv = false
+
+[ffmpeg]
+ffmpeg_path = "ffmpeg"                # PATHから検索。実行ファイルのパスも指定可能
+# 空なら[output]のエンコーダー・画質・ピクセル形式を使用。
+# 空でなければ、その設定一式を以下の引数で置き換えます。
+# 例: ["-c:v", "hevc_nvenc", "-preset", "p5", "-cq", "20", "-b:v", "0",
+#      "-c:a", "copy", "-c:s", "copy", "-pix_fmt", "yuv420p"]
+encoder_args = []
+# 出力ファイル名の直前に追加するFFmpegオプション。
+# 例: ["-metadata", "title=Enhanced video", "-movflags", "+faststart"]
+# シェルコマンドではなく、1要素が1引数です。入力(-i)や出力ファイル名は書かないでください。
+output_args = []

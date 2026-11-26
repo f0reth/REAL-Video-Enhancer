@@ -8,7 +8,7 @@ import tempfile
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".mts", ".m2ts", ".wmv", ".flv"}
 
 
-def plan_jobs(source, destination, recursive=False):
+def plan_jobs(source, destination, recursive=False, extension="mkv"):
     source, destination = Path(source).resolve(), Path(destination).resolve()
     if destination == source or destination.is_relative_to(source):
         raise ValueError("Batch output directory must be outside the input directory")
@@ -17,7 +17,7 @@ def plan_jobs(source, destination, recursive=False):
     if not inputs:
         raise ValueError("No video files found in input directory")
     # Keep the input extension in the name so clip.mp4 and clip.mkv never collide.
-    return [(p, destination / p.relative_to(source).parent / (p.name + ".enhanced.mkv")) for p in inputs]
+    return [(p, destination / p.relative_to(source).parent / (p.name + f".enhanced.{extension}")) for p in inputs]
 
 
 def run_jobs(args, ffmpeg_path, jobs):
@@ -31,7 +31,7 @@ def run_jobs(args, ffmpeg_path, jobs):
             continue
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".mkv", prefix=".rve-", delete=False) as handle:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=destination.suffix, prefix=".rve-", delete=False) as handle:
                 temporary = Path(handle.name)
             values = vars(args).copy()
             values.update(input=str(source), output=str(temporary), overwrite=True)

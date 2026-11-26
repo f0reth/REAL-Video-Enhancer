@@ -10,6 +10,10 @@ class HandleApplication:
     def __init__(self, argv=None):
         self.exit_code = 0
         self.args = self.handleArguments(argv)
+        if self.args.show_config:
+            import json
+            print(json.dumps(vars(self.args), indent=2, ensure_ascii=False))
+            return
         if self.args.list_models:
             from .models import CATALOG
             for name, (_, task, backends) in CATALOG.items():
@@ -137,7 +141,8 @@ class HandleApplication:
             subtitle_encoder_preset=self.args.subtitle_encoder_preset,
             audio_bitrate=self.args.audio_bitrate,
             benchmark=self.args.benchmark,
-            custom_encoder=self.args.custom_encoder,
+            encoder_args=self.args.encoder_args,
+            output_args=self.args.output_args,
             border_detect=self.args.border_detect,
             hdr_mode=self.args.hdr_mode,
             pixelFormat=self.args.video_pixel_format,
@@ -165,7 +170,8 @@ class HandleApplication:
 
         """
         parser = argparse.ArgumentParser(
-            description="Upscale and interpolate videos without a GUI"
+            description="Upscale and interpolate videos without a GUI",
+            allow_abbrev=False
         )
 
         parser.add_argument(
@@ -247,7 +253,8 @@ class HandleApplication:
         parser.add_argument(
             "--tensorrt-dynamic-shapes",
             help="Saves time by generating a dynamic engine so the tensorrt engine can be used with multiple resolutions.",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
+            default=False,
         )
         parser.add_argument(
             "--scene-detect-method",
@@ -270,21 +277,24 @@ class HandleApplication:
         parser.add_argument(
             "--overwrite",
             help="Overwrite output video if it already exists.",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
+            default=False,
         )
         parser.add_argument(
             "--border-detect",
             help="Detects current borders and removes them, useful for removing black bars.",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
+            default=False,
         )
         parser.add_argument(
             "--crf",
             help="Constant rate factor for videos, lower setting means higher quality.",
-            default="18",
+            default=18,
+            type=int,
         )
         parser.add_argument(
             "--video-encoder-preset",
-            help="encoder preset that sets default encoder settings useful for hardware encoders. (Overwritten by custom encoder)",
+            help="encoder preset that sets default encoder settings useful for hardware encoders. (Overridden by --encoder-args)",
             default="libx264",
             choices=[
                 "libx264",
@@ -305,7 +315,7 @@ class HandleApplication:
         )
         parser.add_argument(
             "--video-pixel-format",
-            help="pixel format for output video. (Overwritten by custom encoder)",
+            help="pixel format for output video. (Overridden by --encoder-args)",
             default="yuv420p",
             choices=[
                 "yuv420p",
@@ -320,7 +330,7 @@ class HandleApplication:
 
         parser.add_argument(
             "--audio-encoder-preset",
-            help="encoder preset that sets default encoder settings. (Overwritten by custom encoder)",
+            help="encoder preset that sets default encoder settings. (Overridden by --encoder-args)",
             default="copy_audio",
             choices=[
                 "aac",
@@ -349,12 +359,9 @@ class HandleApplication:
             type=str,
         )
 
-        parser.add_argument(
-            "--custom-encoder",
-            help="custom encoder",
-            default=None,
-            type=str,
-        )
+        from .config import string_array
+        parser.add_argument("--encoder-args", type=string_array, default=[], help="JSON array replacing FFmpeg encoder/pixel format settings")
+        parser.add_argument("--output-args", type=string_array, default=[], help="JSON array of additional FFmpeg output options")
         parser.add_argument(
             "--tilesize",
             help="upscale images in smaller chunks, default is the size of the input video",
@@ -388,30 +395,31 @@ class HandleApplication:
         parser.add_argument(
             "--benchmark",
             help="Benchmark without saving video",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
+            default=False,
         )
         parser.add_argument(
             "--uhd-mode",
             help="Lowers the resoltion flow is calculated at, speeding up model and saving vram. Helpful for higher resultions.",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             default=False,
         )
         parser.add_argument(
             "--slomo-mode",
             help="Instead of increasing framerate, it will remain the same while just increasing the length of the video.",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             default=False,
         )
         parser.add_argument(
             "--hdr-mode",
             help="Appends ffmpeg command to re encode with hdr colorspace",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             default=False,
         )
         parser.add_argument(
             "--dynamic-scaled-optical-flow",
             help="Scale the optical flow based on the difference between frames, currently only works with the pytorch backend.",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             default=False,
         )
         parser.add_argument(
@@ -423,14 +431,14 @@ class HandleApplication:
         parser.add_argument(
             "--ensemble",
             help="Use ensemble when interpolating if the model supports it.",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             default=False,
         )
 
         parser.add_argument(
             "--output-to-mpv",
             help="Outputs to mpv instead of an output file (requires mpv to be installed)",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             default=False,
         )
         parser.add_argument(
@@ -465,10 +473,15 @@ class HandleApplication:
         parser.add_argument("--denoise-model", metavar="NAME_OR_PATH", help="Denoising model, e.g. drunet (downloaded automatically)")
         parser.add_argument("--models-dir", default=str(Path(__file__).resolve().parent.parent / "models"), help="Model download and TensorRT engine cache directory")
         parser.add_argument("--list-models", action="store_true", help="List downloadable models and supported backends")
-        parser.add_argument("--recursive", action="store_true", help="Include subdirectories for directory input")
-        # append extra args
+        parser.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=False, help="Include subdirectories for directory input")
+        parser.add_argument("--batch-extension", choices=["mkv", "mp4", "mov", "webm", "avi"], default="mkv", help="Output container extension for directory input")
+        config = parser.add_mutually_exclusive_group()
+        config.add_argument("--config", help="Read this TOML file instead of the application rve.toml")
+        config.add_argument("--no-config", action="store_true", help="Use built-in defaults without reading a file")
+        parser.add_argument("--show-config", action="store_true", help="Print effective settings as JSON and exit")
         self.parser = parser
-        return parser.parse_args(argv)
+        from .config import parse_with_config
+        return parse_with_config(parser, list(sys.argv[1:] if argv is None else argv))
 
     def checkArguments(self):
         from pathlib import Path
@@ -477,6 +490,8 @@ class HandleApplication:
         def require(condition, message):
             if not condition:
                 self.parser.error(message)
+        require(not ((a.output_to_mpv or a.benchmark) and (a.encoder_args or a.output_args)),
+                "Custom FFmpeg arguments require file output (not benchmark or mpv)")
         require(a.input is not None, "--input is required")
         require(Path(a.input).exists(), "Input video or directory does not exist")
         self.jobs = None
@@ -485,7 +500,7 @@ class HandleApplication:
             require(not a.benchmark and not a.output_to_mpv, "Directory input cannot be combined with benchmark or mpv")
             from .batch import plan_jobs
             try:
-                self.jobs = plan_jobs(a.input, a.output, a.recursive)
+                self.jobs = plan_jobs(a.input, a.output, a.recursive, a.batch_extension)
             except ValueError as exc:
                 self.parser.error(str(exc))
         else:

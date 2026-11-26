@@ -164,7 +164,8 @@ class FFmpegWrite(Buffer):
         audio_bitrate: str,
         pixelFormat: str,
         overwrite: bool,
-        custom_encoder: str,
+        encoder_args: list[str] | None,
+        output_args: list[str] | None,
         benchmark: bool,
         slowmo_mode: bool,
         upscaleTimes: int,
@@ -197,7 +198,8 @@ class FFmpegWrite(Buffer):
         self.audio_bitrate = audio_bitrate
         self.pixelFormat = pixelFormat
         self.overwrite = overwrite
-        self.custom_encoder = custom_encoder
+        self.encoder_args = encoder_args or []
+        self.output_args = output_args or []
         self.benchmark = benchmark
         self.slowmo_mode = slowmo_mode
         self.upscaleTimes = upscaleTimes
@@ -302,7 +304,7 @@ class FFmpegWrite(Buffer):
                 "error",
             ]
 
-            if self.custom_encoder is None:
+            if not self.encoder_args:
                 pre_in_set = self.video_encoder.getPreInputSettings()
                 if pre_in_set is not None:
                     command += pre_in_set.split()
@@ -356,10 +358,8 @@ class FFmpegWrite(Buffer):
 
 
 
-            if self.custom_encoder is not None:
-
-                for i in self.custom_encoder.split():
-                    command.append(i)
+            if self.encoder_args:
+                command.extend(self.encoder_args)
             else:
                 if not self.audio_encoder.getPresetTag() == "copy_audio":
                     command += [
@@ -412,6 +412,7 @@ class FFmpegWrite(Buffer):
                         "-movflags",
                         "+faststart",
                     ]
+            command.extend(self.output_args)
             command +=[
                 f"{self.outputFile}",
             ]

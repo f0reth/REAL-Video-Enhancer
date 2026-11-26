@@ -18,6 +18,65 @@ PyTorchのみで使う場合は `backend/requirements.txt`、NCNNの場合は
 `backend/requirements-ncnn.txt` を使用し、実行時に `--backend` を指定してください。
 GUI・Qtのインストールは不要です。`python -m backend` でも起動できます。
 
+## 設定ファイル
+
+アプリ直下の **`rve.toml`** を起動時に自動で読み込みます。実行したフォルダを変えても
+同じファイルが使われます。ファイルがなければ組み込み既定値で動作します。
+同梱のファイルには全設定と説明があり、必要な項目だけ残したファイルも使えます。
+
+| セクション | 設定内容 |
+| --- | --- |
+| `[output]` | 出力先、上書き、一括出力の拡張子、エンコーダー、画質、音声・字幕 |
+| `[render]` | 入力、再帰処理、処理区間、モデル、補間倍率、タイル、シーン検出など |
+| `[rve]` | バックエンド、デバイス、精度、GPU、モデル保存先、TensorRTなど |
+| `[ffmpeg]` | FFmpegの実行パス、エンコード引数、追加の出力引数 |
+
+優先順位は **CLIで明示した値 > 設定ファイル > 組み込み既定値** です。
+たとえば `overwrite = true` でも `--no-overwrite` でその実行だけ無効にできます。
+配列はCLIで明示するとファイルの配列全体を置き換えます。
+
+```powershell
+# 自動読込（入力・出力もファイルで設定していれば引数不要）
+.venv/Scripts/python.exe REAL-Video-Enhancer.py
+# 別ファイルを使用。自動読込ファイルとのマージは行いません
+.venv/Scripts/python.exe REAL-Video-Enhancer.py --config anime.toml
+# 読み込んだファイルと適用後の値を表示。推論・ダウンロードは行いません
+.venv/Scripts/python.exe REAL-Video-Enhancer.py --show-config
+# ファイルを使わずCLIのみで指定
+.venv/Scripts/python.exe REAL-Video-Enhancer.py --no-config -i input.mp4 -o output.mkv
+```
+
+ファイル内の相対パスは**その設定ファイルの場所**を基準に解決します。
+CLIで指定した相対パスは実行時の作業フォルダが基準です。
+モデル名（`drunet`など）とPATHで検索する `ffmpeg` はそのまま扱います。
+Windowsのパスは `'D:\videos'` のようにシングルクォートで囲むとバックスラッシュをエスケープせずに書けます。
+設定名の誤り、型や選択肢の不正、明示したファイルの不存在はエラーになります。
+
+### FFmpegの動画出力設定
+
+通常は `[output]` の `video_encoder_preset`、`crf`、`video_pixel_format` などを設定します。
+FFmpegの引数を直接指定する場合は、次の配列を使います。
+
+```toml
+[ffmpeg]
+ffmpeg_path = "ffmpeg"
+encoder_args = [
+  "-c:v", "hevc_nvenc", "-preset", "p5", "-cq", "20", "-b:v", "0",
+  "-pix_fmt", "yuv420p", "-c:a", "copy", "-c:s", "copy",
+]
+output_args = ["-metadata", "title=Enhanced video"]
+```
+
+- `encoder_args = []` は `[output]` のエンコーダー・画質・ピクセル形式を使います。
+- 空でない `encoder_args` は、それらの設定とHDR・faststartの自動付加を置き換えます。必要な音声・字幕のエンコーダーも配列に含めてください。
+- `output_args` はエンコード設定の後、出力ファイル名の直前に追加します。メタデータ・muxerオプションなどに使えます。通常の `[output]` 設定とも併用できます。
+- 1要素が1引数です。値に空白があっても分割しません。シェルは使いません。入力の `-i` や出力ファイル名は追加しないでください。
+- 配列内の値はFFmpegにそのまま渡します。パスの自動解決はしません。FFmpeg側で無効なオプションや組み合わせは処理失敗として報告します。
+- これらの配列はファイル出力専用です。benchmark / mpvモードとの併用はエラーになります。
+
+CLIからは `--encoder-args` / `--output-args` にJSON配列を渡せます。
+以前の文字列形式 `--custom-encoder` は削除し、配列に統一しています。
+
 ## ノイズ除去
 
 ```powershell
@@ -38,7 +97,7 @@ DRUNetは解像度を変えずにノイズを除去します。ノイズレベ�
 ```
 
 - `--recursive` を付けると子フォルダも処理します。
-- 元の階層を保ち、`episode.mp4.enhanced.mkv` のように保存します。
+- 元の階層を保ち、既定では `episode.mp4.enhanced.mkv` のように保存します。`[output].batch_extension` または `--batch-extension` で拡張子を変更できます。
 - 出力フォルダは入力フォルダの外側を指定してください。
 - 既存出力はスキップします。置き換える場合は `--overwrite` を指定します。
 - 動画ごとに別プロセスで順番に処理し、失敗しても残りを続行します。
