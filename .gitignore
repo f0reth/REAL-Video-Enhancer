@@ -9,3 +9,9 @@ __pycache__/
 build
 dist
 venv
+
+.venv/
+models/
+.test-output/
+ffmpeg_log.txt
+mpv_log.txt

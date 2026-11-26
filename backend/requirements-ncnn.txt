@@ -1,0 +1,4 @@
+-r requirements.txt
+ncnn
+upscale_ncnn_py
+rife-ncnn-vulkan-python-tntwise

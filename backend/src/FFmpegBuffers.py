@@ -23,26 +23,26 @@ class Buffer(ABC):
 
 class FFmpegRead(Buffer):
     def __init__(
-            self, 
-            inputFile, 
-            width, 
-            height, 
-            start_time, 
-            end_time, 
-            borderX, 
-            borderY, 
+            self,
+            inputFile,
+            width,
+            height,
+            start_time,
+            end_time,
+            borderX,
+            borderY,
             hdr_mode,
             backend: str = "pytorch",
             device: str = "cuda",
             gpu_id: int = 0,
             dtype: str = "float16",
-            color_space=None, 
-            color_primaries=None, 
-            color_transfer=None, 
+            color_space=None,
+            color_primaries=None,
+            color_transfer=None,
             input_pixel_format: str | None = None,
             ffmpeg_path: str = "./bin/ffmpeg",
         ):
-        
+
         self.inputFile = inputFile
         self.width = width
         self.height = height
@@ -79,11 +79,13 @@ class FFmpegRead(Buffer):
         self.readQueue = queue.Queue(maxsize=25)
 
     def command(self):
-        
+
         command = [
             f"{self.ffmpeg_path}",
+            "-ss", str(self.start_time),
             "-i",
             f"{self.inputFile}",
+            "-t", str(self.end_time - self.start_time),
         ]
 
         filter_string = f"crop={self.width}:{self.height}:{self.borderX}:{self.borderY},scale=w=iw*sar:h=ih" #+ ":in_range=limited:out_range=full,format=yuv420p" if self.yuv420pMOD == "yuv420p" else "" # fix dar != sar
@@ -103,7 +105,7 @@ class FFmpegRead(Buffer):
             "-s",
             f"{self.width}x{self.height}",
             "-"
-            
+
         ]
 
         log("FFMPEG READ COMMAND: " + str(command))
@@ -125,7 +127,7 @@ class FFmpegRead(Buffer):
             rgb_image = cv2.cvtColor(yuv_image, cv2.COLOR_YUV2RGB_I420)
             # cv2.imwrite("temp_rgb_image.png", rgb_image)  # Debugging line, can be removed
             chunk = rgb_image.tobytes()
-        
+
         return chunk
 
     def read_frames_into_queue(self):
@@ -136,6 +138,8 @@ class FFmpegRead(Buffer):
             frame = Frame(self.backend, self.width, self.height, self.device, self.gpu_id, self.hdr_mode, self.dtype)
             frame.set_frame_bytes(chunk)
             self.readQueue.put(frame)
+        if self.readProcess.wait() != 0:
+            raise RuntimeError("FFmpeg failed to decode input video")
         self.readQueue.put(None)
 
     def get(self) -> Frame:
@@ -265,8 +269,8 @@ class FFmpegWrite(Buffer):
                 f"atrim=start={self.start_time},asetpts=PTS-STARTPTS",
 
             ]
-            
-            
+
+
             if self.hdr_mode:
 
                 # override pixel format
@@ -278,12 +282,12 @@ class FFmpegWrite(Buffer):
 
                 if self.pixelFormat in pxfmtdict:
                     self.pixelFormat = pxfmtdict[self.pixelFormat]
-                
+
                 command += [
                     "-pix_fmt",
                     self.pixelFormat,
                 ]
-                
+
             command += [
                 "-",
             ]
@@ -326,15 +330,17 @@ class FFmpegWrite(Buffer):
                     # Put timestamp hygiene flags *before* the input they apply to.
                     "-fflags",
                     "+genpts",
+                    "-ss", str(self.start_time),
+                    "-t", str(self.end_time - self.start_time),
                     "-i",
                     f"{self.inputFile}",
                     "-map",
                     "0:v",  # Map video stream from input 0
                     "-map",
                     "1:a?",
-                    "-map",
-                    "1:s?",
                 ]
+                if self.merge_subtitles:
+                    command += ["-map", "1:s?"]
 
                 # Output timestamp/interleave hygiene.
                 command += [
@@ -348,7 +354,7 @@ class FFmpegWrite(Buffer):
                     "0",
                 ]
 
-                
+
 
             if self.custom_encoder is not None:
 
@@ -366,8 +372,8 @@ class FFmpegWrite(Buffer):
                 command += self.subtitle_encoder.getPostInputSettings().split()
 
                 if self.hdr_mode:
-                    
-                    
+
+
 
                     # override pixel format
                     pxfmtdict = {
@@ -442,14 +448,14 @@ class FFmpegWrite(Buffer):
                 "-",
             ]
 
-        
+
         return command
 
     def get_num_frames_rendered(self):
         return self.framesRendered
 
     def put_frame_in_write_queue(self, frame):
-        
+
         self.writeQueue.put(frame)
 
     def write_out_frames(self):
@@ -462,7 +468,7 @@ class FFmpegWrite(Buffer):
                 frame = self.writeQueue.get()
                 if frame is None:
                     break
-                
+
                 self.writeProcess.stdin.buffer.write(frame)
 
             self.writeProcess.stdin.close()
@@ -471,7 +477,7 @@ class FFmpegWrite(Buffer):
 
             renderTime = time.time() - self.startTime
             log(f"\nTime to complete render: {round(renderTime, 2)}")
-            
+
         except Exception as e:
             log(str(e))
             self.onErroredExit()
@@ -479,8 +485,8 @@ class FFmpegWrite(Buffer):
         if exit_code != 0:
             self.onErroredExit()
             return
-        
-        
+
+
 
     def onErroredExit(self):
         log("FFmpeg failed to render the video.")
@@ -504,8 +510,7 @@ class FFmpegWrite(Buffer):
             print("Failed to read FFmpeg log file.")
             print(str(e))
 
-        time.sleep(1)
-        os._exit(1)
+        raise RuntimeError("FFmpeg failed to encode output video")
 
     def __del__(self):
         self.ffmpeg_log.close()
@@ -550,7 +555,8 @@ class MPVOutput:
             self.FFMPegWrite.writeProcess.stdout.close()
             self.proc.wait()
             self.stop()
-            os._exit(0) # force exit
+            if self.proc.returncode:
+                raise RuntimeError("mpv failed")
 
     def stop(self):
         """

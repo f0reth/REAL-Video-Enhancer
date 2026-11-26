@@ -1,0 +1,100 @@
+import argparse
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from backend.cli import HandleApplication, main
+from backend.batch import plan_jobs, run_jobs
+from backend.models import resolve_model
+
+
+class CLITests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / "source.mp4"
+        self.source.write_bytes(b"video")
+
+    def parse(self, *args):
+        app = HandleApplication.__new__(HandleApplication)
+        app.args = app.handleArguments(list(args))
+        return app
+
+    def test_defaults_and_subtitles(self):
+        app = self.parse("--no-merge-subtitles")
+        self.assertEqual(app.args.backend, "tensorrt")
+        self.assertFalse(app.args.merge_subtitles)
+
+    def test_input_validation_before_loading_inference(self):
+        for flags in [[], ["-i", str(self.source)],
+                      ["-i", str(self.source), "-o", str(self.source), "--overwrite"],
+                      ["-i", str(self.source), "-o", str(self.root / "out.mkv"), "--interpolate-factor", "nan"]]:
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    main(flags)
+                self.assertEqual(error.exception.code, 2)
+
+    def test_model_resolved_and_passed_as_restoration(self):
+        with patch("backend.models.resolve_model", return_value="C:/models/drunet.pth") as resolve, \
+             patch("shutil.which", return_value="ffmpeg"), \
+             patch.object(HandleApplication, "renderVideo") as render:
+            app = HandleApplication(["-i", str(self.source), "-o", str(self.root / "out.mkv"), "--denoise-model", "drunet"])
+        self.assertEqual(app.args.extra_restoration_models, ["C:/models/drunet.pth"])
+        self.assertEqual(resolve.call_args.args[1:3], ("denoise", "tensorrt"))
+        render.assert_called_once()
+
+    def test_recursive_plan_preserves_hierarchy_and_avoids_collisions(self):
+        source = self.root / "input"
+        (source / "sub").mkdir(parents=True)
+        for relative in ["clip.mp4", "clip.mkv", "sub/clip.mp4", "notes.txt"]:
+            (source / relative).touch()
+        jobs = plan_jobs(source, self.root / "output", True)
+        self.assertEqual(len(jobs), 3)
+        self.assertEqual(len({str(output) for _, output in jobs}), 3)
+        self.assertEqual(len(plan_jobs(source, self.root / "output")), 2)
+        with self.assertRaises(ValueError):
+            plan_jobs(source, source / "output", True)
+
+    def test_batch_continues_after_failure(self):
+        jobs = [(self.source, self.root / "a.mkv"), (self.source, self.root / "b.mkv")]
+        with patch("subprocess.run", side_effect=[argparse.Namespace(returncode=1), argparse.Namespace(returncode=0)]) as run, contextlib.redirect_stderr(io.StringIO()):
+            result = run_jobs(argparse.Namespace(overwrite=False), "ffmpeg", jobs)
+        self.assertEqual(result, 1)
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse((self.root / "a.mkv").exists())
+        self.assertTrue((self.root / "b.mkv").exists())
+        self.assertFalse(list(self.root.glob(".rve-*")))
+
+    def test_failed_overwrite_preserves_existing_output(self):
+        output = self.root / "out.mkv"
+        output.write_bytes(b"original")
+        with patch("subprocess.run", return_value=argparse.Namespace(returncode=1)), contextlib.redirect_stderr(io.StringIO()):
+            result = run_jobs(argparse.Namespace(overwrite=True), "ffmpeg", [(self.source, output)])
+        self.assertEqual(result, 1)
+        self.assertEqual(output.read_bytes(), b"original")
+
+    def test_download_is_cached(self):
+        response = io.BytesIO(b"weights")
+        response.headers = {"Content-Length": "7"}
+        with patch("urllib.request.urlopen", return_value=response) as download:
+            first = resolve_model("drunet", "denoise", "tensorrt", self.root)
+            second = resolve_model("drunet", "denoise", "tensorrt", self.root)
+        self.assertEqual(first, second)
+        self.assertEqual(Path(first).read_bytes(), b"weights")
+        download.assert_called_once()
+
+    def test_incomplete_download_is_not_published(self):
+        response = io.BytesIO(b"short")
+        response.headers = {"Content-Length": "100"}
+        with patch("urllib.request.urlopen", return_value=response), self.assertRaises(OSError):
+            resolve_model("drunet", "denoise", "tensorrt", self.root)
+        self.assertFalse((self.root / "drunet_color.pth").exists())
+        self.assertFalse(list(self.root.glob("*.part")))
+
+
+if __name__ == "__main__":
+    unittest.main()

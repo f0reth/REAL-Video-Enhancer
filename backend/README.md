@@ -1,3 +1,3 @@
-# rve-backend-py
+# Inference backend
 
-pip install --pre -r  requirements.txt --extra-index-url https://download.pytorch.org/whl/test/cu126
+Run `python -m backend --help` from the repository root. See the root README for setup and CLI examples.

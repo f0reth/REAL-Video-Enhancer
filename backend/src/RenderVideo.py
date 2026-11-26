@@ -1,10 +1,9 @@
 from threading import Thread
 import os
+import subprocess
 import math
 from time import sleep, time
-from typing import Optional
 import sys
-from multiprocessing import shared_memory
 import cv2
 
 from .FFmpegBuffers import FFmpegRead, FFmpegWrite, MPVOutput
@@ -17,42 +16,8 @@ from .utils.VideoInfo import OpenCVInfo
 import numpy as np
 
 
-def remove_shared_memory_block(name):
-    try:
-        existing_shm = shared_memory.SharedMemory(name=name)
-        existing_shm.close()
-        existing_shm.unlink()
-        print(f"Shared memory block '{name}' removed.")
-    except FileNotFoundError:
-        print(f"Shared memory block '{name}' does not exist.")
-    except Exception as e:
-        print(f"Error removing shared memory block '{name}': {e}")
-
-
 class Render:
-    """
-    Subclass of FFmpegRender
-    FFMpegRender options:
-    inputFile: str, The path to the input file.
-    outputFile: str, The path to the output file.
-    interpolateTimes: int, this sets the multiplier for the framerate when interpolating, when only upscaling this will be set to 1.
-    encoder: str, The exact name of the encoder ffmpeg will use (default=libx264)
-    pixelFormat: str, The pixel format ffmpeg will use, (default=yuv420p)
-
-    interpolateOptions:
-    interpolationMethod
-    upscaleModel
-    backend (pytorch,ncnn,tensorrt)
-    device (cpu,cuda)
-    precision (float16,float32)
-
-    NOTE:
-    Everything in here has to happen in a specific order:
-    Get the video properties (res,fps,etc)
-    set up upscaling/interpolation, this gets the scale for upscaling if upscaling is the current task
-    assign framechunksize to a value, as this is needed to catch bytes and set up shared memory
-    set up shared memory
-    """
+    """Run one video through inference and FFmpeg, propagating worker failures."""
 
     def __init__(
         self,
@@ -90,10 +55,8 @@ class Render:
         hdr_mode: bool = False,
         merge_subtitles: bool = True,
         # misc
-        pause_shared_memory_id=None,
         sceneDetectMethod: str = "pyscenedetect",
         sceneDetectSensitivity: float = 3.0,
-        sharedMemoryID: Optional[str] = None,
         trt_optimization_level: int = 3,
         trt_dynamic_shapes: bool = False,
         override_upscale_scale: int | None = None,
@@ -115,17 +78,15 @@ class Render:
         # also used to help with performace and caching
         self.maxTimestep = (interpolateFactor - 1) / interpolateFactor
         self.ceilInterpolateFactor = math.ceil(self.interpolateFactor)
-        
+
         # self.setupRender = self.returnFrame  # set it to not convert the bytes to array by default, and just pass chunk through
         self.setupFrame0 = None
         self.interpolateOption = None
         self.upscaleOption = None
-        self.isPaused = False
         self.drba = drba
         self.sceneDetectModelPath = sceneDetectModel
         self.sceneDetectMethod = sceneDetectMethod
         self.sceneDetectSensitivty = sceneDetectSensitivity
-        self.sharedMemoryID = sharedMemoryID
         self.trt_optimization_level = trt_optimization_level
         self.uncacheNextFrame = False
         self.UHD_mode = UHD_mode
@@ -138,21 +99,23 @@ class Render:
         self.override_upscale_scale = override_upscale_scale
         self.trt_dynamic_shapes = trt_dynamic_shapes
         self.extraRestorationModels = []
-        
+
         if cwd:
             log("Working Directory: " + cwd)
         else:
             cwd = os.getcwd()
             log("No Working Directory specified, using current directory: " + cwd)
         videoInfo = OpenCVInfo(input_file=inputFile, start_time=start_time, end_time=end_time, ffmpeg_path=ffmpeg_path)
-        
-        if not videoInfo.is_valid_video:
-            log("Input video is not valid!")
-        
+
+        if not videoInfo.is_valid_video():
+            raise ValueError("Input video is not valid!")
+
         if start_time is None:
             start_time = 0
         if end_time is None:
-            end_time = videoInfo.get_duration_seconds()
+            end_time = videoInfo.get_duration_seconds() + start_time
+        if end_time <= start_time:
+            raise ValueError("Selected time range is outside the input video")
 
         self.width, self.height = videoInfo.get_width_x_height()
         self.originalWidth = self.width
@@ -192,17 +155,19 @@ class Render:
         else:
             self.upscaleTimes = 1  # if no upscaling, it will default to 1
             self.modelScale = 1
-            
 
-        
+
+
         if extraRestorationModels:
             for model in extraRestorationModels:
                 extraRestoration = self.setupExtraRestoration(model)
                 if extraRestoration:
+                    if self.backend in ("pytorch", "tensorrt") and extraRestoration.getScale() != 1:
+                        raise ValueError("Restoration and denoising models must have scale 1")
                     log("Using Extra Restoration Model: " + model)
                     self.extraRestorationModels.append(extraRestoration)
                     extraRestoration.hotUnload()  # unload model to free up memory for trt enging building
-        
+
 
         if interpolateModel:
             self.setupInterpolate()
@@ -213,12 +178,12 @@ class Render:
 
         for extraRestoration in self.extraRestorationModels:
             extraRestoration.hotReload()
-        
+
         if self.modelScale and self.override_upscale_scale:
             if int(self.modelScale) == int(self.override_upscale_scale):
                 log("Override upscale scale is set to the same value as the model scale, this will not change the output resolution.")
                 self.override_upscale_scale = False
-        
+
         log(f"Upscale Times: {self.override_upscale_scale if self.override_upscale_scale else self.upscaleTimes}")
         log(f"Interpolate Factor: {self.interpolateFactor}")
         log(f"Total Output Frames: {self.totalOutputFrames}")
@@ -276,40 +241,45 @@ class Render:
             ffmpeg_log_file=os.path.join(cwd, "ffmpeg_log.txt"),
         )
 
-        shm_mul = self.override_upscale_scale if self.override_upscale_scale else self.upscaleTimes
-        hdr_mul = 6 if hdr_mode else 3
+        self.informationHandler = InformationWriteOut(self.totalOutputFrames)
 
-        self.informationHandler = InformationWriteOut(
-            sharedMemoryID=sharedMemoryID,
-            sharedMemoryChunkSize=self.originalHeight*self.originalWidth*shm_mul*shm_mul*hdr_mul,
-            paused_shared_memory_id=pause_shared_memory_id,
-            outputWidth=self.originalWidth*shm_mul,
-            outputHeight=self.originalHeight*shm_mul,
-            croppedOutputWidth=self.width*shm_mul,
-            croppedOutputHeight=self.height*shm_mul,
-            totalOutputFrames=self.totalOutputFrames,
-            border_detect=border_detect,
-            hdr_mode=hdr_mode,
-            
-        )
-        
-
-        self.renderThread = Thread(target=self.render)
-        self.ffmpegReadThread = Thread(target=self.readBuffer.read_frames_into_queue)
-        self.ffmpegWriteThread = Thread(target=self.writeBuffer.write_out_frames)
-        self.sharedMemoryThread = Thread(
-            target=self.informationHandler.writeOutInformation
-        )
-
-        self.sharedMemoryThread.start()
-        self.ffmpegReadThread.start()
-        self.ffmpegWriteThread.start()
-        self.renderThread.start()
-
+        from queue import Queue, Empty
+        errors = Queue()
+        def guarded(target):
+            try:
+                target()
+            except BaseException as exc:
+                errors.put(exc)
+        targets = [self.render, self.readBuffer.read_frames_into_queue,
+                   self.writeBuffer.write_out_frames, self.informationHandler.writeOutInformation]
+        mpv = None
         if output_to_mpv:
-            MPVOut = MPVOutput(self.writeBuffer, width=self.width*self.upscaleTimes, height=self.height*self.upscaleTimes,fps=self.fps*self.interpolateFactor, outputFrameChunkSize=self.outputFrameChunkSize)
-            MPVoutThread = Thread(target=MPVOut.write_out_frames)
-            MPVoutThread.start()
+            mpv = MPVOutput(self.writeBuffer, width=self.width*self.upscaleTimes,
+                            height=self.height*self.upscaleTimes, fps=self.fps*self.interpolateFactor,
+                            outputFrameChunkSize=self.outputFrameChunkSize)
+            targets.append(mpv.write_out_frames)
+        threads = [Thread(target=guarded, args=(target,), daemon=True) for target in targets]
+        try:
+            for thread in threads:
+                thread.start()
+            while any(thread.is_alive() for thread in threads):
+                try:
+                    raise errors.get(timeout=0.1)
+                except Empty:
+                    pass
+            if not errors.empty():
+                raise errors.get()
+        finally:
+            self.informationHandler.stopWriting()
+            for process in [self.readBuffer.readProcess, self.writeBuffer.writeProcess,
+                            mpv.proc if mpv else None]:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
 
     def write_bytes_to_cv2_frame_debug(self, frame):
         # Convert the byte array to a numpy array
@@ -332,65 +302,60 @@ class Render:
         """
 
         while True:
-            if not self.informationHandler.get_is_paused():
-                frame = self.readBuffer.get()
-                #self.write_bytes_to_cv2_frame_debug(frame)
-                if frame is None:
-                    self.informationHandler.stopWriting()
-                    break
+            frame = self.readBuffer.get()
+            #self.write_bytes_to_cv2_frame_debug(frame)
+            if frame is None:
+                self.informationHandler.stopWriting()
+                break
 
-                for extraRestoration in self.extraRestorationModels:
-                    frame = extraRestoration(frame)
+            for extraRestoration in self.extraRestorationModels:
+                frame = extraRestoration(frame)
 
-                if self.interpolateModel:
-                    sceneDetect = self.sceneDetect.detect(frame)
-                    interpolated_frames = self.interpolateOption(
-                        img1=frame,
-                        transition=sceneDetect,
-                    )
-                    if not interpolated_frames:
-                        return
-                    
-                    for interpolated_frame in interpolated_frames:
+            if self.interpolateModel:
+                sceneDetect = self.sceneDetect.detect(frame)
+                interpolated_frames = self.interpolateOption(
+                    img1=frame,
+                    transition=sceneDetect,
+                )
+                if interpolated_frames is None:
+                    interpolated_frames = []
 
-                        if self.upscaleModel:
-                            interpolated_frame = self.upscaleOption(
-                                interpolated_frame
-                            )
-                        if self.override_upscale_scale:
-                            interpolated_frame = resize_image_bytes(interpolated_frame.get_frame_bytes(),
-                                               width=self.width*self.modelScale,
-                                               height=self.height*self.modelScale,
-                                               target_width=self.width*self.override_upscale_scale,
-                                               target_height=self.height*self.override_upscale_scale,)
-                        self.informationHandler.setPreviewFrame(interpolated_frame.get_frame_bytes() if type(interpolated_frame) != bytes else interpolated_frame)
-                        self.informationHandler.setFramesRendered(frames_rendered)
-                        self.writeBuffer.writeQueue.put(interpolated_frame.get_frame_bytes() if type(interpolated_frame) != bytes else interpolated_frame)
-                
-                
+                for interpolated_frame in interpolated_frames:
 
-                if self.upscaleModel:
-                    frame = self.upscaleOption(
-                        frame
-                    )
-                
-                
-                
-                if self.override_upscale_scale:
-                    frame = resize_image_bytes(frame.get_frame_bytes(),
-                                               width=self.width*self.modelScale,
-                                               height=self.height*self.modelScale,
-                                               target_width=self.width*self.override_upscale_scale,
-                                               target_height=self.height*self.override_upscale_scale,)
+                    if self.upscaleModel:
+                        interpolated_frame = self.upscaleOption(
+                            interpolated_frame
+                        )
+                    if self.override_upscale_scale:
+                        interpolated_frame = resize_image_bytes(interpolated_frame.get_frame_bytes(),
+                                           width=self.width*self.modelScale,
+                                           height=self.height*self.modelScale,
+                                           target_width=self.width*self.override_upscale_scale,
+                                           target_height=self.height*self.override_upscale_scale,)
+                    self.informationHandler.setFramesRendered(frames_rendered)
+                    self.writeBuffer.writeQueue.put(interpolated_frame.get_frame_bytes() if type(interpolated_frame) != bytes else interpolated_frame)
 
-                
-                self.informationHandler.setFramesRendered(frames_rendered)
-                self.informationHandler.setPreviewFrame(frame.get_frame_bytes() if type(frame) != bytes else frame)
-                
-                self.writeBuffer.writeQueue.put(frame.get_frame_bytes() if type(frame) != bytes else frame)
-                frames_rendered += int(self.ceilInterpolateFactor)
-            else:
-                sleep(1)
+
+
+            if self.upscaleModel:
+                frame = self.upscaleOption(
+                    frame
+                )
+
+
+
+            if self.override_upscale_scale:
+                frame = resize_image_bytes(frame.get_frame_bytes(),
+                                           width=self.width*self.modelScale,
+                                           height=self.height*self.modelScale,
+                                           target_width=self.width*self.override_upscale_scale,
+                                           target_height=self.height*self.override_upscale_scale,)
+
+
+            self.informationHandler.setFramesRendered(frames_rendered)
+
+            self.writeBuffer.writeQueue.put(frame.get_frame_bytes() if type(frame) != bytes else frame)
+            frames_rendered += int(self.ceilInterpolateFactor)
         self.writeBuffer.writeQueue.put(None)
         """
         tracer.stop()
@@ -398,7 +363,7 @@ class Render:
         profiler.stop()
         print(profiler.output_text(unicode=True, color=True))
         """
-    
+
     def upscalePytorchObject(self, modelPath=None):
         from .pytorch.UpscaleTorch import UpscalePytorch
         return UpscalePytorch(
@@ -414,7 +379,7 @@ class Render:
             hdr_mode=self.hdr_mode,
             trt_static_shape= not self.trt_dynamic_shapes,
         )
-    
+
     def upscaleNCNNObject(self, scale=None, modelPath=None):
         from .ncnn.UpscaleNCNN import UpscaleNCNN
         path, last_folder = os.path.split(modelPath)
@@ -445,7 +410,7 @@ class Render:
         log("Setting up Extra Restoration")
         if self.backend == "pytorch" or self.backend == "tensorrt":
             return self.upscalePytorchObject(modelPath)
-        
+
         if self.backend == "ncnn":
             return self.upscaleNCNNObject(scale=1, modelPath=modelPath)
 
@@ -454,20 +419,20 @@ class Render:
         if self.backend == "pytorch" or self.backend == "tensorrt":
 
             self.upscaleOption = self.upscalePytorchObject(self.upscaleModel)
-            self.modelScale = self.upscaleOption.getScale() 
-            
+            self.modelScale = self.upscaleOption.getScale()
+
 
         if self.backend == "ncnn":
             from .ncnn.UpscaleNCNN import getNCNNScale
 
             self.modelScale = getNCNNScale(modelPath=self.upscaleModel)
-            
+
             self.upscaleOption = self.upscaleNCNNObject(scale=self.modelScale, modelPath=self.upscaleModel)
 
         if self.backend == "directml":  # i dont want to work with this shit
             from .onnx.UpscaleONNX import UpscaleONNX
             self.modelScale = UpscaleONNX.getModelScale(self.upscaleModel)
-            
+
             self.upscaleOption = UpscaleONNX(
                 modelPath=self.upscaleModel,
                 precision=self.precision,
@@ -476,7 +441,7 @@ class Render:
                 scale=self.modelScale
             )
         self.upscaleTimes = self.modelScale if not self.override_upscale_scale else self.override_upscale_scale
-        
+
 
 
     def setupInterpolate(self):
