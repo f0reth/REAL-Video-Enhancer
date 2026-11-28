@@ -166,7 +166,10 @@ class Frame:
         Get the frame as a numpy array in SDR format (H, W, C) with dtype uint8.
         """
         np_frame = self.get_frame_np()
-        if self.hdr_mode:
+        if np.issubdtype(np_frame.dtype, np.floating):
+            # Inference tensors contain normalized RGB, including FP16 output.
+            np_frame = (np.clip(np_frame.astype(np.float32), 0, 1) * 255).round().astype(np.uint8)
+        elif self.hdr_mode:
             # Convert from HDR (uint16) to SDR (uint8)
             np_frame = (np.clip(np_frame.astype(np.float32) / 65535.0, 0, 1) * 255).astype(np.uint8)
         return np_frame
