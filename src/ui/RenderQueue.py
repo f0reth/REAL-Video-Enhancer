@@ -1,6 +1,10 @@
 from PySide6.QtWidgets import QListWidget
 from ..Jobs import Job, JobState, RenderOptions
 from ..Output import Reservations
+from pathlib import Path
+
+STATE_LABELS = dict(zip(JobState, ('待機', '準備', '実行', '一時停止要求中', '一時停止',
+    '取消中', '取消済み', '失敗', '出力置換の再確認待ち', '出力確定中', '出力確定失敗', '完了')))
 
 
 class RenderQueue:
@@ -22,7 +26,7 @@ class RenderQueue:
     def refresh(self):
         self.qlistwidget.clear()
         for job in self.queue:
-            text = f"{job.options.inputFile} — {job.state.value}"
+            text = f"{Path(job.options.inputFile).name} — {STATE_LABELS[job.state]} → {job.options.outputPath}"
             if job.error:
                 text += f" — {job.error}"
             self.qlistwidget.addItem(text)

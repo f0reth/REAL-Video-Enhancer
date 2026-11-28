@@ -1,5 +1,3 @@
-from dataclasses import replace, fields
-import uuid
 from src.constants import CUSTOM_MODELS_PATH, IS_STEAM, MODELS_PATH, CWD,  IS_INSTALLED, TEMP_DOWNLOAD_PATH, USE_LOCAL_BACKEND, PLATFORM
 import os
 try: 
@@ -20,6 +18,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QFileDialog,
     QMessageBox,
+    QWidget, QFormLayout,
 
 )
 from PySide6.QtGui import QIcon
@@ -27,7 +26,6 @@ from PySide6.QtGui import QIcon
 from mainwindow import Ui_MainWindow
 from PySide6 import QtSvg  # Import the QtSvg module so svg icons can be used on windows
 from src.version import version
-from src.ModelHandler import getModels, getModelDisplayName
 
 # other imports
 from src.Util import (
@@ -44,21 +42,19 @@ createDirectory(os.path.join(CWD, "python"))
 createDirectory(os.path.join(CWD, "bin"))
 
 
-from src.Jobs import ExecutionSettings, JobState, VideoInfo, ProcessingSettings
-from src.ModelHandler import selected_specs
 from src.DownloadDeps import Dependency, Python, DownloadDependencies
-from src.ui.ProcessTab import ProcessTab
+from src.ui.Editor import Editor
+from src.ui.ModelRegistration import ModelRegistration
+from src.Command import RuntimePaths
+from src.constants import PYTHON_EXECUTABLE_PATH, BACKEND_PATH, FFMPEG_PATH
 from src.ui.DownloadTab import DownloadTab
 from src.ui.SettingsTab import SettingsTab
 from src.Settings import Settings
 from src.ui.HomeTab import HomeTab
 from src.Backendhandler import BackendHandler
-from src.ModelHandler import totalModels
 from src.ui.AnimationHandler import AnimationHandler
 from src.ui.QTstyle import Palette
 from src.ui.QTcustom import RegularQTPopup, NotificationOverlay, TextOutputPopup
-from src.ui.RenderQueue import RenderQueue, RenderOptions
-from src.VideoInfo import VideoLoader
 
 svg = (
     QtSvg.QSvgRenderer()
@@ -66,37 +62,6 @@ svg = (
 
 
 class MainWindow(QMainWindow, Ui_MainWindow):
-    """Main window class for the REAL Video Enhancer application.
-
-    This class extends the QMainWindow and Ui_MainWindow classes to create the main window of the application.
-    It sets up the user interface, connects buttons to switch menus, and handles various functionalities such as rendering, file selection, and backend setup.
-
-    Attributes:
-        homeDir (str): The home directory path.
-        interpolateTimes (int): The number of times to interpolate frames.
-        upscaleTimes (int): The number of times to upscale frames.
-        pipeInFrames (None): Placeholder for input frames.
-        latestPreviewImage (None): Placeholder for the latest preview image.
-        aspect_ratio (float): The aspect ratio of the window.
-
-    Methods:
-        __init__(): Initializes the MainWindow class.
-        QButtonConnect(): Connects buttons to switch menus.
-        setupBackendDeps(): Sets up the backend dependencies.
-        switchToHomePage(): Switches to the home page.
-        switchToProcessingPage(): Switches to the processing page.
-        switchToSettingsPage(): Switches to the settings page.
-        switchToDownloadPage(): Switches to the download page.
-        recursivlyCheckIfDepsOnFirstInstallToMakeSureUserHasInstalledAtLeastOneBackend(): Recursively checks if at least one backend is installed.
-        startRender(): Starts the rendering process.
-        disableProcessPage(): Disables the process page.
-        enableProcessPage(): Enables the process page.
-        getAvailableBackends(): Retrieves the available backends.
-        openInputFile(): Opens an input video file.
-        openOutputFolder(): Opens an output folder.
-        killRenderProcess(): Terminates the render process.
-        closeEvent(event): Handles the close event of the main window."""
-
     def __init__(self, file_to_open=None):
         super().__init__()
 
@@ -116,7 +81,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.settings = settings
 
 
-        log(str(os.environ))
         # setup application
         FileHandler.createDirectory(TEMP_DOWNLOAD_PATH)
 
@@ -136,7 +100,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         log("Backend handler time: " + str(end_time - start_time))
 
         start_time = time.time()
-        self.renderQueue = RenderQueue(self.renderQueueListWidget)
         end_time = time.time()
         log("Render queue time: " + str(end_time - start_time))
 
@@ -239,34 +202,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.systemInfoText.setText(printOut)
         log(printOut)
 
-        # process the output
-        total_ncnn_gpus = -1
-        total_pytorch_gpus = -1
-        halfPrecisionSupport = False
-        for line in self.fullOutput.lower().split("\n"):
-            if "half precision support:" in line:
-                halfPrecisionSupport = "true" in line
-            if "ncnn gpu " in line:  # this is to grab every line with "GPU "
-                total_ncnn_gpus += 1
-            if "pytorch gpu " in line:
-                total_pytorch_gpus += 1
-
-        total_pytorch_gpus = max(0, total_pytorch_gpus)  # minimum gpu id is 0
-        total_ncnn_gpus = max(0, total_ncnn_gpus)
-
-        if self.anyBackendsInstalled:
-            self.processTab = ProcessTab(
-                parent=self,
-                settings=settings,
-            )
         self.homeTab = HomeTab(parent=self)
         self.downloadTab = DownloadTab(parent=self, backends=self.backends)
-        self.settingsTab = SettingsTab(
-            parent=self,
-            halfPrecisionSupport=halfPrecisionSupport,
-            total_ncnn_gpus=total_ncnn_gpus,
-            total_pytorch_gpus=total_pytorch_gpus,
-        )
+        self.settingsTab = SettingsTab(self)
         downloadDeps = DownloadDependencies(False)
         self.downloadTab.hideUninstallButtons()
         self.downloadTab.showUninstallButton(self.backends)
@@ -278,46 +216,40 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if not self.anyBackendsInstalled:
             RegularQTPopup("Welcome to REAL Video Enhancer!\nPlease install at least one backend to get started.")
 
-        # these additions are not ready for stable rve just yet.
-        #self.denoiseContainer.setVisible(False)
-        self.deblurContainer.setVisible(False)
-        #self.denoiseCheckBoxContainer.setVisible(False)
-        self.deblurCheckBoxContainer.setVisible(False)
-
-        #player = QMediaPlayer()
-        #player.setSource(QUrl.fromLocalFile(r"C:\Users\tntwi\Downloads\CodeGeass-OP3.webm"))
-        #player.setVideoOutput(self.VideoPreview)
-        #self.VideoPreview.show()
-        #self.playbutton.clicked.connect(lambda: player.play())
-        if (file_to_open is not None and os.path.isfile(file_to_open) and len(self.backends) > 0):
-            self.loadVideo(file_to_open)
-            self.switchToProcessingPage()
-            self.settings.writeSetting("last_input_folder_location", str(os.path.dirname(file_to_open)))
+        paths = RuntimePaths(PYTHON_EXECUTABLE_PATH, BACKEND_PATH, MODELS_PATH, CUSTOM_MODELS_PATH, CWD, FFMPEG_PATH)
+        self.editor = Editor(paths, self.backends, self.settings, self)
+        self.registration = ModelRegistration(self)
+        index = self.stackedWidget.indexOf(self.procPage)
+        self.stackedWidget.removeWidget(self.procPage)
+        self.procPage.deleteLater()
+        self.procPage = self.editor
+        self.stackedWidget.insertWidget(index, self.editor)
+        app_page = QWidget()
+        app_form = QFormLayout(app_page)
+        app_form.addRow("既定の保存先", self.output_folder_location)
+        app_form.addRow(self.select_output_folder_location_btn)
+        app_form.addRow("PyTorch バージョン", self.pytorch_version)
+        app_form.addRow("PyTorch 実行環境", self.pytorch_backend)
+        old_settings = self.settingsPage
+        settings_index = self.stackedWidget.indexOf(old_settings)
+        self.stackedWidget.removeWidget(old_settings)
+        old_settings.deleteLater()
+        self.settingsPage = app_page
+        self.stackedWidget.insertWidget(settings_index, app_page)
+        self.processBtn.setText("編集")
+        self.downloadBtn.setText("モデル・実行環境")
+        self.settingsBtn.setText("アプリ設定")
+        self.homeBtn.setText("ヘルプ")
+        self.stackedWidget.setCurrentWidget(self.editor)
+        self.setButtonsUnchecked(self.processBtn)
+        if file_to_open:
+            self.editor.load_paths([file_to_open])
 
     def QConnect(self):
-        # connect buttons to switch menus
         self.homeBtn.clicked.connect(self.switchToHomePage)
         self.processBtn.clicked.connect(self.switchToProcessingPage)
         self.settingsBtn.clicked.connect(self.switchToSettingsPage)
         self.downloadBtn.clicked.connect(self.switchToDownloadPage)
-        self.renderPreviewBtn.clicked.connect(self.renderPreview)
-        self.VideoPreview.setVisible(False)
-        self.RenderedPreviewControlsContainer.setVisible(False)
-        # connect getting default output file
-
-    def renderPreview(self):
-        options = self.getCurrentRenderOptions()
-        if options == 1:
-            return
-        os.makedirs(TEMP_DOWNLOAD_PATH, exist_ok=True)
-        options = replace(options,
-            outputPath=os.path.join(TEMP_DOWNLOAD_PATH, f"preview-{uuid.uuid4().hex}.mkv"),
-            startTime=self.startTimeSpinBox.value(), endTime=self.endTimeSpinBox.value(), isPreview=True)
-        try:
-            job = self.renderQueue.create_job(options)
-            self.processTab.submit([job])
-        except (ValueError, OSError) as error:
-            RegularQTPopup(str(error))
 
     def setButtonsUnchecked(self, buttonToIgnore):
         buttons = [
@@ -357,417 +289,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.setButtonsUnchecked(self.downloadBtn)
         self.animationHandler.fadeInAnimation(self.stackedWidget)
 
-    def updateVideoGUIText(self):
-        self.settings.readSettings()
-        if self.isVideoLoaded:
-            upscaleModelName = self.upscaleModelComboBox.currentText()
-            interpolateModelName = self.interpolateModelComboBox.currentText()
-            interpolateTimes = self.getInterpolationMultiplier(interpolateModelName)
-            scale = self.getUpscaleModelScale(upscaleModelName)
-            new_bitrate = 8 if "10" not in self.settingsTab.in_pix_fmt else 10
-            inputText = (
-                f"FPS: {round(self.videoFps, 0)} -> {round(self.videoFps * interpolateTimes, 0) if not self.sloMoModeCheckBox.isChecked() else round(self.videoFps, 0)}\n"
-                + f"Resolution: {self.videoWidth}x{self.videoHeight} -> {self.videoWidth * scale}x{self.videoHeight * scale}\n"
-                + f"Frame Count: {self.videoFrameCount} -> {int(round(self.videoFrameCount * interpolateTimes, 0))}\n"
-                + f"Encoder: {self.videoEncoder} -> {self.settings.values.encoder}\n"
-                + f"Container: {self.videoContainer} -> {self.settings.values.video_container}\n"
-                + f"Color Space: {self.colorSpace} -> {self.colorSpace}\n"
-                + f"Pixel Format: {self.settingsTab.in_pix_fmt} -> {self.settingsTab.out_pixel_fmt}\n"
-                + f"HDR: {self.videoHDR} -> {self.videoHDR if self.settings.values.auto_hdr_mode else 'False'}\n"
-                + f"Bit Depth: {self.videoBitDepth} bit -> {new_bitrate if self.settings.values.auto_hdr_mode else 8} bit\n"
-            )
-            
-            self.inputVideoInfoTextEdit.setFontPointSize(10)
-            self.inputVideoInfoTextEdit.setText(inputText)
-
-    def getInterpolationMultiplier(self, interpolateModelName):
-        if interpolateModelName == "None" or not self.interpolateCheckBox.isChecked():
-            interpolateTimes = 1
-        else:
-            interpolateTimes = self.interpolationMultiplierSpinBox.value()
-        return interpolateTimes
-
-    def getUpscaleModelScale(self, upscaleModelName):
-        if upscaleModelName == "None" or upscaleModelName == "" or not self.upscaleCheckBox.isChecked():
-            scale = 1
-        else:
-            scale = int(self.upscaleScaleSpinBox.value())
-        return scale
-
-    def setDefaultOutputFile(self, inputFile, outputDirectory):
-        """
-        Sets the default output file for the video enhancer.
-        Parameters:
-        - useDefaultVideoPath (bool): Flag indicating whether to use the default video path for the output file.
-        Returns:
-        None
-        """
-
-        # check if there is a video loaded
-        if self.isVideoLoaded:
-            if inputFile.strip().replace(" ", "") == "{MULTIPLE_FILES}":
-                inputFile = " { FILE_NAME } "
-
-            upscaleModelName = self.upscaleModelComboBox.currentText()
-            decompressModelName = self.decompressModelComboBox.currentText()
-            denoiseModelName = self.denoiseModelComboBox.currentText()
-            interpolateModelName = self.interpolateModelComboBox.currentText()
-            
-            interpolateTimes = self.getInterpolationMultiplier(interpolateModelName) if not self.sloMoModeCheckBox.isChecked() else 1
-            scale = self.getUpscaleModelScale(upscaleModelName)
-            container = self.settings.values.video_container
-
-            file_name = os.path.splitext(os.path.basename(inputFile))[0]
-            base_file_name = (
-                f"{file_name}"
-                + ("" if not self.interpolateCheckBox.isChecked() else f"_{getModelDisplayName(interpolateModelName)}")
-                + ("" if not self.decompressCheckBox.isChecked() else f"_{getModelDisplayName(decompressModelName)}")
-                + ("" if  not self.denoiseCheckBox.isChecked() else f"_{getModelDisplayName(denoiseModelName)}")
-                + ("" if  not self.upscaleCheckBox.isChecked() else f"_{getModelDisplayName(upscaleModelName)}")
-                + f"_{round(interpolateTimes * self.videoFps, 0)}fps"
-                + f"_{scale * self.videoWidth}x{scale * self.videoHeight}"
-            )
-            output_file = os.path.join(
-                outputDirectory,
-                f"{base_file_name}.{container}",
-            )
-            iteration = 0
-            while os.path.isfile(output_file):
-                output_file = os.path.join(
-                    outputDirectory,
-                    f"{base_file_name}_({iteration}).{container}",
-                )
-                iteration += 1
-            self.outputFileText.setText(output_file)
-            return output_file
-
-    def updateVideoGUIDetails(self):
-        isInterpolate = self.interpolateCheckBox.isChecked()
-        isUpscale = self.upscaleCheckBox.isChecked()
-        isDeblur = self.deblurCheckBox.isChecked()
-        isDenoise = self.denoiseCheckBox.isChecked()
-        isDecompress = self.decompressCheckBox.isChecked()
-        
-        self.interpolationContainer.setVisible(isInterpolate)
-        self.interpolateContainer_2.setVisible(isInterpolate)
-        self.deblurContainer.setVisible(isDeblur)
-        self.denoiseContainer.setVisible(isDenoise)
-        self.decompressContainer.setVisible(isDecompress)
-        
-        # disable decompress for now
-        #self.decompressCheckBoxContainer.setVisible(False)
-        #self.decompressContainer.setVisible(False)
-        
-        # set interpolation container visible if interpolate model is not none
-        self.upscaleContainer.setVisible(isUpscale or isDeblur or isDenoise or isDecompress)
-        self.generalUpscaleContainer.setVisible(isUpscale)
-        self.settings.readSettings()
-        self.setDefaultOutputFile(self.inputFileText.text(), str(os.path.dirname(self.inputFileText.text())) if (self.settings.values.use_same_output_folder_as_input_file_enabled and self.isVideoLoaded and len(self.batchVideos) == 0 and os.path.exists(os.path.dirname(self.inputFileText.text()))) else self.settings.values.output_folder_location)
-        self.updateVideoGUIText()
-        self.startTimeSpinBox.setMaximum(self.videoLength)
-        self.endTimeSpinBox.setMaximum(self.videoLength)
-        self.timeInVideoScrollBar.setMaximum(self.videoLength)
-        if isUpscale and (self.upscaleModelComboBox.currentText() != "" or self.upscaleModelComboBox.currentText() != "None"):
-            try:
-                max_scale = totalModels[self.upscaleModelComboBox.currentText()][2]
-                self.upscaleScaleSpinBox.setMaximum(max_scale if max_scale > 0 else 4)
-            except KeyError: # idk why it does this, gui is shit tbh.
-                self.upscaleScaleSpinBox.setMaximum(4)
-
-    def getCurrentRenderOptions(self, input_file=None, output_path=None):
-        interpolate = self.interpolateModelComboBox.currentText()
-        upscale = self.upscaleModelComboBox.currentText()
-        deblur = self.deblurModelComboBox.currentText()
-        denoise = self.denoiseModelComboBox.currentText()
-        decompress = self.decompressModelComboBox.currentText()
-        scene_detect_method = self.scene_change_detection_method.currentText()
-        input_file = self.inputFileText.text() if input_file is None else input_file
-        output_path = self.outputFileText.text() if output_path is None else output_path
-        if not self.interpolateCheckBox.isChecked():
-            interpolate = None
-        if not self.upscaleCheckBox.isChecked():
-            upscale = None
-        if not self.deblurCheckBox.isChecked():
-            deblur = None
-        if not self.denoiseCheckBox.isChecked():
-            denoise = None
-        if not self.decompressCheckBox.isChecked():
-            decompress = None
-        if not self.isVideoLoaded:
-            NotificationOverlay("Video is not loaded!", self, timeout=1500)
-            return 1
-
-        if not interpolate and not upscale and not deblur and not denoise and not decompress:
-            NotificationOverlay("Please select at least one model!", self, timeout=1500)
-            return 1
-
-        backend = self.backendComboBox.currentText()
-        interpolateModels, upscaleModels, deblurModels, denoiseModels, decompressModels, sceneChangeModels = getModels(backend)
-
-        selections = {"interpolate": interpolate, "upscale": upscale, "deblur": deblur,
-                      "denoise": denoise, "decompress": decompress}
-        if interpolate and self.settings.values.scene_change_detection_enabled and scene_detect_method in sceneChangeModels:
-            selections["scene"] = scene_detect_method
-        models = selected_specs(backend, selections)
-        by_kind = {model.kind: model for model in models}
-        upscaleTimes = int(self.upscaleScaleSpinBox.value()) if upscale else 1
-        hdrmode = False
-        if self.settings.values.auto_hdr_mode and (self.videoHDR or self.videoBitDepth > 8):
-            hdrmode = True
-        return RenderOptions(
-            inputFile=input_file,
-            outputPath=output_path,
-            video=VideoInfo(self.videoWidth, self.videoHeight, self.videoFps, self.videoFrameCount),
-            processing=ProcessingSettings(
-                tiling_enabled=self.tilingCheckBox.isChecked(),
-                tile_size=int(self.tileSizeComboBox.currentText()),
-                interpolate_factor=self.getInterpolationMultiplier(self.interpolateModelComboBox.currentText()) if interpolate else 1,
-                upscale_factor=upscaleTimes,
-                benchmark=self.benchmarkModeCheckBox.isChecked(),
-                slow_motion=self.sloMoModeCheckBox.isChecked() if interpolate else False,
-                dynamic_flow=self.dynamicScaledOpticalFlowCheckBox.isChecked() if interpolate else False,
-                ensemble=self.ensembleCheckBox.isChecked() if interpolate else False,
-                hdr=hdrmode),
-            backend=self.backendComboBox.currentText(),
-            encoding=self.currentEncoding,
-            execution=ExecutionSettings(**{f.name: getattr(self.settings.values, f.name) for f in fields(ExecutionSettings)}),
-            models=models,
-        )
-
-    def queueOptions(self, options):
-        try:
-            self.renderQueue.add(options)
-        except (ValueError, OSError) as error:
-            RegularQTPopup(str(error))
-
-    def addToRenderQueue(self):
-        self.settings.readSettings()
-        input_file = self.inputFileText.text()
-        output_path = self.outputFileText.text()
-
-        if "{MULTIPLE_FILES}" in input_file.strip().replace(" ", ""):
-            output_path = os.path.dirname(output_path)
-            for video in self.batchVideos:
-                videoHandler = VideoLoader(video)
-                videoHandler.loadVideo()
-                videoHandler.getData()
-                self.videoWidth = videoHandler.width
-                self.videoHeight = videoHandler.height
-                self.videoFps = videoHandler.fps
-                self.videoLength = videoHandler.duration
-                self.videoFrameCount = videoHandler.total_frames
-                self.videoEncoder = videoHandler.codec_str
-                self.videoBitrate = videoHandler.bitrate
-                self.videoContainer = videoHandler.videoContainer
-                self.colorSpace = videoHandler.color_space
-                self.pixelFMT = videoHandler.pixel_format
-                self.videoHDR = videoHandler.is_hdr
-                self.videoBitDepth = videoHandler.bit_depth
-                
-
-                # set output_path for checking
-                default_output_path = self.setDefaultOutputFile(
-                    video, output_path
-                )
-
-                # check if file already exists in renderQueue
-                if any(item.outputPath == default_output_path for item in self.renderQueue.getQueue()):
-                    NotificationOverlay(f"Skipped (Already in queue): {default_output_path}", self, timeout=1500)
-                    continue
-
-                renderOptions = self.getCurrentRenderOptions(
-                    input_file=video,
-                    output_path=self.setDefaultOutputFile(video, output_path),
-                )
-                if renderOptions == 1:
-                    return
-                # alert user that item has been added to queue
-                self.queueOptions(renderOptions)
-                
-
-            # clear batch file list
-            self.batchVideos = []
-            return
-
-
-        for renderOptions in self.renderQueue.getQueue():
-            if output_path == renderOptions.outputPath:
-                NotificationOverlay("Output file already in queue!", self, timeout=1500)
-                return
-
-        renderOptions = self.getCurrentRenderOptions()
-        if renderOptions == 1:
-            return
-        # alert user that item has been added to queue
-        NotificationOverlay(
-            f"{self.inputFileText.text()} Added to queue!", self, timeout=1500
-        )
-        self.queueOptions(renderOptions)
-
-    def startRender(self, renderQueue=None):
-        if not renderQueue:
-            renderQueue = self.renderQueue
-        if len(renderQueue.queue) == 0:
-            NotificationOverlay("Render queue is empty!", self, timeout=1500)
-            return
-        self.startRenderButton.setEnabled(False)
-        self.VideoPreview.setVisible(False)
-        self.previewLabel.setVisible(True)
-
-        self.disableProcessPage()
-        
-        self.processTab.run(renderQueue)
-
-    def disableProcessPage(self):
-        for child in self.generalSettings.children():
-            child.setEnabled(False)
-        for child in self.advancedSettings.children():
-            child.setEnabled(False)
-        for child in self.renderQueueTab.children():
-            child.setEnabled(False)
-        for child in self.encoderSettings.children():
-            child.setEnabled(False)
-        self.RenderedPreviewControlsContainer.setEnabled(False)
-        self.scrollArea_4.setEnabled(True)
-        self.scrollAreaWidgetContents_4.setEnabled(False)
-        self.widget_5.setEnabled(True)
-        self.outputFileContainer.setEnabled(True)
-        self.openOutputFolderButton.setEnabled(True)
-        self.outputFileContainer.setEnabled(True)
-
-    def enableProcessPage(self):
-        for child in self.generalSettings.children():
-            child.setEnabled(True)
-        for child in self.advancedSettings.children():
-            child.setEnabled(True)
-        for child in self.renderQueueTab.children():
-            child.setEnabled(True)
-        for child in self.encoderSettings.children():
-            child.setEnabled(True)
-        self.RenderedPreviewControlsContainer.setEnabled(True)
-        self.scrollAreaWidgetContents_4.setEnabled(True)
-
-    def loadVideo(self, inputFile, multi_file=False):
-        if "{MULTIPLE_FILES}" in inputFile.strip().replace(" ", ""):
-            return
-        if inputFile == "":
-            NotificationOverlay("Please select a video file!", self, timeout=1500)
-            return
-        if multi_file:
-            self.outputFileText.setEnabled(False)
-            for file in os.listdir(inputFile):
-                video = os.path.join(inputFile, file)
-                videoHandler = VideoLoader(video)
-                videoHandler.loadVideo()
-                if videoHandler.isValidVideo():
-                   self.batchVideos.append(video)
-            if self.batchVideos == 0:
-                NotificationOverlay("No valid videos found in the selected folder!", self, timeout=1500)
-                return
-            NotificationOverlay("Loaded " + str(len(self.batchVideos)) + " videos.", self, timeout=1500)
-            self.inputFileText.setText(" { MULTIPLE_FILES } ")
-            self.inputFileText.setEnabled(False)
-            self.videoWidth = 0
-            self.videoHeight = 0
-            self.videoFps = 0
-            self.videoLength = 0
-            self.videoFrameCount = 0
-            self.videoEncoder = "Multi File"
-            self.videoBitrate = "Multi File"
-            self.videoContainer = "Multi File"
-            self.colorSpace = "Multi File"
-            self.pixelFMT = "Multi File"
-            self.videoHDR = "Multi File"
-            self.videoBitDepth = "Multi File"
-        else:
-                    
-            videoHandler = VideoLoader(inputFile)
-            videoHandler.loadVideo()
-            if (
-                not videoHandler.isValidVideo()
-            ):  # this handles case for invalid youtube link and invalid video file
-                NotificationOverlay("Not a valid input!", self, timeout=1500)
-                return
-            videoHandler.getData()
-            self.videoWidth = videoHandler.width
-            self.videoHeight = videoHandler.height
-            self.videoFps = videoHandler.fps
-            self.videoLength = videoHandler.duration
-            self.videoFrameCount = videoHandler.total_frames
-            self.videoEncoder = videoHandler.codec_str
-            self.videoBitrate = videoHandler.bitrate
-            self.videoContainer = videoHandler.videoContainer
-            self.colorSpace = videoHandler.color_space
-            self.pixelFMT = videoHandler.pixel_format
-            self.videoHDR = videoHandler.is_hdr
-            self.videoBitDepth = videoHandler.bit_depth
-
-            self.inputFileText.setText(inputFile)
-            self.outputFileText.setEnabled(True)
-
-        self.outputFileSelectButton.setEnabled(True)
-        self.openOutputFolderButton.setEnabled(True)    
-        self.isVideoLoaded = True
-        self.updateVideoGUIDetails()
-
-    # input file button
-    def openInputFile(self):
-        """
-        Opens a video file and checks if it is valid,
-
-        if it is valid, it will set self.inputFile to the input file, and set the text input field to the input file path.
-        if it is not valid, it will give a warning to the user.
-
-        > IMPLEMENT AFTER SELECT AI >  Last, It will enable the output select button, and auto create a default output file
-
-        *NOTE
-        This function will set self.videoWidth, self.videoHeight, and self.videoFps
-
-        """
-
-        fileFilter = "Video files (*.mp4 *.mov *.webm *.mkv);;All Files (*)"
-        inputFile, _ = QFileDialog.getOpenFileName(
-            parent=self,
-            caption="Select File",
-            dir=self.settings.values.last_input_folder_location if os.path.exists(self.settings.values.last_input_folder_location) else self.homeDir,
-            filter=fileFilter,
-        )
-        self.loadVideo(inputFile)
-        self.settings.writeSetting("last_input_folder_location", str(os.path.dirname(inputFile)))
-    
-    def openBatchFiles(self):
-        inputFolder = QFileDialog.getExistingDirectory(
-            self,
-            caption="Select Input Directory",
-            dir=self.homeDir,
-        )
-        self.loadVideo(inputFolder, multi_file=True)
-
-    def importCustomModel(self, format: str):
+    def importCustomModel(self, format):
         if format == "pytorch":
-            path, _ = QFileDialog.getOpenFileName(self, "Select PyTorch model", self.homeDir, "Models (*.pth *.safetensors)")
+            path, _ = QFileDialog.getOpenFileName(self, "PyTorch モデルを登録", self.homeDir, "Models (*.pth *.safetensors)")
         else:
-            path = QFileDialog.getExistingDirectory(self, "Select NCNN model directory (matching .param and .bin)", self.homeDir)
+            path = QFileDialog.getExistingDirectory(self, "NCNN モデルフォルダを登録", self.homeDir)
         if path:
-            self.processTab.registerModel(path, format)
-
-    # output file button
-    def openOutputFolder(self):
-        """
-        Opens home folder or the same folder as the input file only if the input file is a single file,
-        sets the directory that is selected to the self.outputFolder variable
-        sets the outputFileText to the output directory
-
-        It will also read the input file name, and generate an output file based on it.
-        """
-        outputFolder = QFileDialog.getExistingDirectory(
-            self,
-            caption="Select Output Directory",
-            dir=str(os.path.dirname(self.inputFileText.text())) if (self.isVideoLoaded and len(self.batchVideos) == 0 and os.path.exists(os.path.dirname(self.inputFileText.text()))) else self.homeDir,
-        )
-        self.outputFileText.setText(
-            os.path.join(outputFolder, self.setDefaultOutputFile(self.inputFileText.text(), outputFolder))
-        )
+            self.registration.registerModel(path, format)
 
     def closeEvent(self, event):
 
@@ -782,12 +310,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             QMessageBox.StandardButton.No,  # type: ignore
         )
         if reply == QMessageBox.Yes:  # type: ignore
-            if hasattr(self, "processTab"):
+            if hasattr(self, "editor"):
                 event.ignore()
                 def close_when_drained():
                     self._closing = True
                     self.close()
-                self.processTab.shutdown(close_when_drained)
+                self.editor.shutdown(lambda: self.registration.shutdown(close_when_drained))
             else:
                 event.accept()
         else:
