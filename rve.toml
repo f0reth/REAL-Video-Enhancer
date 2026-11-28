@@ -6,12 +6,12 @@
 [output]
 # output = 'D:\enhanced'             # 単一動画なら出力ファイル、一括なら出力フォルダ
 overwrite = false
-batch_extension = "mkv"              # 一括出力: mkv / mp4 / mov / webm / avi
+batch_extension = "mkv"                   # 一括出力: mkv / mp4 / mov / webm / avi
 video_encoder_preset = "libx264"
 crf = 18
 video_pixel_format = "yuv420p"
 audio_encoder_preset = "copy_audio"
-audio_bitrate = "192k"                # 音声を再エンコードするときに使用
+audio_bitrate = "192k"                    # 音声を再エンコードするときに使用
 subtitle_encoder_preset = "copy_subtitle"
 merge_subtitles = true
 
@@ -25,10 +25,10 @@ recursive = false
 # upscale_model = "custom:my-anime"   # --import-upscale-modelで取り込んだ名前
 # interpolate_model = "rife-4.26"     # 使用時は倍率も2以上に設定
 interpolate_factor = 1.0
-extra_restoration_models = []         # 例: ["deh264"]
+extra_restoration_models = []             # 例: ["deh264"]
 tilesize = 0
-scene_detect_method = "pyscenedetect"
-scene_detect_threshold = 4.0
+scene_detect_method = "sudo_scene_detect"
+scene_detect_threshold = 6.0
 # scene_detect_model = 'models\scene.pt'
 border_detect = false
 hdr_mode = false
@@ -46,13 +46,13 @@ pytorch_gpu_id = 0
 ncnn_gpu_id = 0
 models_dir = "models"
 # cwd = '.'                          # FFmpegログの保存先。既存のフォルダを指定
-tensorrt_opt_profile = 3
+tensorrt_opt_profile = 5
 tensorrt_dynamic_shapes = false
 benchmark = false
 output_to_mpv = false
 
 [ffmpeg]
-ffmpeg_path = "ffmpeg"                # PATHから検索。実行ファイルのパスも指定可能
+ffmpeg_path = "ffmpeg" # PATHから検索。実行ファイルのパスも指定可能
 # 空なら[output]のエンコーダー・画質・ピクセル形式を使用。
 # 空でなければ、その設定一式を以下の引数で置き換えます。
 # 例: ["-c:v", "hevc_nvenc", "-preset", "p5", "-cq", "20", "-b:v", "0",
