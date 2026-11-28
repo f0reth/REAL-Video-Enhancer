@@ -6,6 +6,8 @@ import uuid
 
 from .ModelSpec import ModelSpec
 from .GenerateFFMpegCommand import EncodingSettings
+from .EncoderCapabilities import validate_container
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,9 @@ class VideoInfo:
     height: int
     fps: float
     frame_count: int
+    color_space: str | None = None
+    color_primaries: str | None = None
+    color_transfer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -60,7 +65,8 @@ class RenderOptions:
 
     def validate(self):
         self.encoding.validate()
-        backend = self.backend.split()[0]
+        validate_container(self.encoding, Path(self.outputPath).suffix.lower().lstrip('.'))
+        backend = self.backend.split()[0] if self.backend else ''
         if backend not in ("pytorch", "tensorrt", "ncnn"):
             raise ValueError(f"Unsupported backend: {backend}")
         if not math.isfinite(self.video.fps) or self.video.fps <= 0 or self.video.frame_count <= 0 or self.video.width <= 0 or self.video.height <= 0:
@@ -71,8 +77,12 @@ class RenderOptions:
             raise ValueError("Invalid video interval")
         if backend == "ncnn" and self.processing.hdr:
             raise ValueError("NCNN does not support HDR")
+        if self.processing.hdr and self.encoding.pixel_format not in ('yuv420p10le', 'yuv422p10le', 'yuv444p10le', 'p010le'):
+            raise ValueError('HDR処理には10 bit画素形式を指定してください')
         if self.processing.upscale_factor < 1 or not math.isfinite(self.processing.interpolate_factor) or self.processing.interpolate_factor < 1:
             raise ValueError("Invalid scale")
+        if backend == 'ncnn' and not float(self.processing.interpolate_factor).is_integer():
+            raise ValueError('NCNN の補間倍率は整数を指定してください')
         if self.processing.tile_size < 0 or self.execution.precision not in ("auto", "float16", "float32"):
             raise ValueError("Invalid tile size or precision")
         if not 0 <= self.execution.tensorrt_optimization_level <= 5 or min(self.execution.ncnn_gpu_id, self.execution.pytorch_gpu_id) < 0:
@@ -80,11 +90,11 @@ class RenderOptions:
         if self.processing.dynamic_flow and self.execution.uhd_mode and (self.video.width > 1920 or self.video.height > 1080):
             raise ValueError("Dynamic optical flow cannot be combined with UHD mode")
         for model in self.models:
-            if backend not in model.backends:
+            if not model.supports(backend):
                 raise ValueError(f"{model.name} does not support {backend}")
             if model.kind == "interpolate":
                 for enabled, option in ((self.processing.ensemble, "ensemble"), (self.processing.dynamic_flow, "dynamic_flow")):
-                    if enabled and option not in model.options:
+                    if enabled and not model.supports(backend, option):
                         raise ValueError(f"{model.name} does not support {option}")
 
 

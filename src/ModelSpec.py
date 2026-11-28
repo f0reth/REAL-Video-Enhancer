@@ -39,6 +39,9 @@ class ModelSpec:
     download: str | None = None
     files: tuple[ModelFile, ...] = ()
 
+    def supports(self, backend, option=None):
+        return backend.split()[0] in self.backends and (option is None or option in self.options)
+
     def verify(self):
         if not self.files and self.download is None:
             raise ValueError(f"Unverified local model: {self.name}")

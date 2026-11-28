@@ -19,10 +19,20 @@ class EncodingSettings:
     hdr: bool = False
 
     def validate(self):
-        if self.codec not in ("libx264", "libx265", "libvpx-vp9", "libsvtav1", "h264_nvenc", "hevc_nvenc", "av1_nvenc", "prores_ks", "ffv1", "utvideo"):
+        from .EncoderCapabilities import ENCODERS
+        spec = ENCODERS.get(self.codec)
+        if spec is None:
             raise ValueError(f"Unsupported encoder: {self.codec}")
-        if self.quality is not None and not 0 <= self.quality <= (63 if self.codec in ("libvpx-vp9", "libsvtav1") else 51):
-            raise ValueError("Quality is outside the encoder's range")
+        if self.pixel_format not in spec.pixels:
+            raise ValueError(f"{self.codec}: unsupported pixel format {self.pixel_format}")
+        if spec.quality and (self.quality is None or not 0 <= self.quality <= spec.maximum):
+            raise ValueError(f"{spec.quality}: 0–{spec.maximum} required")
+        if self.preset is not None and self.preset not in spec.presets:
+            raise ValueError(f"{self.codec}: unsupported speed {self.preset}")
+        if self.audio_codec not in ('copy', 'aac', 'libopus', 'libvorbis', 'flac', 'pcm_s16le', 'none'):
+            raise ValueError('Unsupported audio codec')
+        if self.subtitle_codec not in ('copy', 'mov_text', 'srt', 'webvtt', 'none'):
+            raise ValueError('Unsupported subtitle codec')
         if self.codec == "prores_ks" and self.profile not in range(6):
             raise ValueError("ProRes requires profile 0-5")
 
@@ -46,8 +56,10 @@ def build_encoder_command(settings: EncodingSettings):
             command += ["-lossless", "1"]
     if settings.hdr and settings.codec == "libx265" and not settings.lossless:
         command += ["-x265-params", "hdr-opt=1"]
-    command += ["-pix_fmt", settings.pixel_format, "-c:a", settings.audio_codec, "-c:s", settings.subtitle_codec]
-    if settings.audio_codec != "copy":
+    command += ["-pix_fmt", settings.pixel_format]
+    command += ['-an'] if settings.audio_codec == 'none' else ['-c:a', settings.audio_codec]
+    command += ['-sn'] if settings.subtitle_codec == 'none' else ['-c:s', settings.subtitle_codec]
+    if settings.audio_codec not in ("copy", 'none'):
         command += ["-b:a", settings.audio_bitrate]
     for flag, value in (("-colorspace", settings.color_space), ("-color_primaries", settings.color_primaries), ("-color_trc", settings.color_transfer)):
         if value is not None:
