@@ -25,8 +25,9 @@ SECTIONS = {
         "benchmark", "output_to_mpv",
     },
     "ffmpeg": {"ffmpeg_path", "encoder_args", "output_args"},
+    "model_import": {"import_upscale_model", "model_name"},
 }
-PATH_KEYS = {"input", "output", "models_dir", "cwd", "scene_detect_model"}
+PATH_KEYS = {"input", "output", "models_dir", "cwd", "scene_detect_model", "import_upscale_model"}
 MODEL_KEYS = {"upscale_model", "denoise_model", "interpolate_model", "extra_restoration_models"}
 LIST_KEYS = {"extra_restoration_models", "encoder_args", "output_args"}
 

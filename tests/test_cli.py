@@ -47,15 +47,31 @@ class CLITests(unittest.TestCase):
         self.assertEqual(resolve.call_args.args[1:3], ("denoise", "tensorrt"))
         render.assert_called_once()
 
+    def test_invalid_scene_detection_fails_before_model_loading(self):
+        with patch("backend.models.resolve_model") as resolve, contextlib.redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaises(SystemExit) as result:
+                HandleApplication(["--no-config", "-i", str(self.source),
+                                   "-o", str(self.root / "out.mp4"),
+                                   "--interpolate-model", "rife-4.26", "--interpolate-factor", "2",
+                                   "--scene-detect-method", "sudo_scene_detect"])
+        self.assertEqual(result.exception.code, 2)
+        self.assertIn("model-based detection requires", errors.getvalue())
+        resolve.assert_not_called()
+
     def test_recursive_plan_preserves_hierarchy_and_avoids_collisions(self):
         source = self.root / "input"
         (source / "sub").mkdir(parents=True)
-        for relative in ["clip.mp4", "clip.mkv", "sub/clip.mp4", "notes.txt"]:
+        for relative in ["clip.mp4", "other.mkv", "sub/clip.mp4", "notes.txt"]:
             (source / relative).touch()
         jobs = plan_jobs(source, self.root / "output", True)
         self.assertEqual(len(jobs), 3)
         self.assertEqual(len({str(output) for _, output in jobs}), 3)
         self.assertEqual(len(plan_jobs(source, self.root / "output")), 2)
+        same_folder = plan_jobs(source, source, extension="mp4", operations=("denoise",))
+        self.assertEqual(same_folder[0][1].name, "clip_denoise.mp4")
+        (source / "clip_denoise.mp4").touch()
+        with self.assertRaisesRegex(ValueError, "overwrite an input"):
+            plan_jobs(source, source, extension="mp4", operations=("denoise",))
         with self.assertRaises(ValueError):
             plan_jobs(source, source / "output", True)
 

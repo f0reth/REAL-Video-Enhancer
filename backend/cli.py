@@ -10,6 +10,13 @@ class HandleApplication:
     def __init__(self, argv=None):
         self.exit_code = 0
         self.args = self.handleArguments(argv)
+        if self.args.denoise_only:
+            self.args.upscale_model = None
+            self.args.interpolate_model = None
+            self.args.interpolate_factor = 1.0
+            self.args.override_upscale_scale = None
+            self.args.extra_restoration_models = []
+            self.args.slomo_mode = False
         if self.args.model_name and not self.args.import_upscale_model:
             self.parser.error("--model-name requires --import-upscale-model")
         if self.args.show_config:
@@ -481,6 +488,7 @@ class HandleApplication:
             default=None,
         )
         parser.add_argument("--denoise-model", metavar="NAME_OR_PATH", help="Denoising model, e.g. drunet (downloaded automatically)")
+        parser.add_argument("--denoise-only", action="store_true", help="Disable interpolation, upscaling and extra restoration from the configuration")
         parser.add_argument("--models-dir", default=str(Path(__file__).resolve().parent.parent / "models"), help="Model download and TensorRT engine cache directory")
         parser.add_argument("--list-models", action="store_true", help="List downloadable and imported models with supported backends")
         parser.add_argument("--import-upscale-model", metavar="PATH", help="Copy a local PyTorch upscale model into models_dir and exit")
@@ -507,12 +515,14 @@ class HandleApplication:
         require(a.input is not None, "--input is required")
         require(Path(a.input).exists(), "Input video or directory does not exist")
         self.jobs = None
+        from .batch import processing_names, output_name
+        operations = processing_names(a)
         if Path(a.input).is_dir():
             require(a.output is not None, "Directory input requires an output directory")
             require(not a.benchmark and not a.output_to_mpv, "Directory input cannot be combined with benchmark or mpv")
             from .batch import plan_jobs
             try:
-                self.jobs = plan_jobs(a.input, a.output, a.recursive, a.batch_extension)
+                self.jobs = plan_jobs(a.input, a.output, a.recursive, a.batch_extension, operations)
             except ValueError as exc:
                 self.parser.error(str(exc))
         else:
@@ -520,6 +530,13 @@ class HandleApplication:
         require(a.output is not None or a.benchmark or a.output_to_mpv,
                 "--output is required unless --benchmark or --output-to-mpv is used")
         if a.output and self.jobs is None:
+            require(Path(a.input).resolve() != Path(a.output).resolve(),
+                    "Input and output must be different files")
+            if not a.benchmark and not a.output_to_mpv:
+                destination = Path(a.output)
+                extension = destination.suffix.lstrip('.')
+                require(bool(extension), "Single-video output requires a file extension")
+                a.output = str(destination.with_name(output_name(a.input, extension, operations)))
             require(Path(a.input).resolve() != Path(a.output).resolve(),
                     "Input and output must be different files")
             require(not Path(a.output).exists() or a.overwrite or a.benchmark,
@@ -540,6 +557,9 @@ class HandleApplication:
         except ValueError as exc:
             self.parser.error(str(exc))
         require(a.scene_detect_model is None or Path(a.scene_detect_model).is_file(), "Scene detection model does not exist")
+        require(a.scene_detect_method.lower() in ("mean", "mean_diff", "mean_segmented", "pyscenedetect", "none")
+                or a.scene_detect_model is not None,
+                "Unknown scene detection method without a model: use mean, mean_diff, mean_segmented, pyscenedetect or none; model-based detection requires --scene-detect-model")
         require(a.backend != "directml" or not (a.denoise_model or a.extra_restoration_models), "DirectML does not support restoration")
         for value in [a.start_time, a.end_time]:
             require(value is None or (math.isfinite(value) and value >= 0),

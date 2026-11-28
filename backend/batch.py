@@ -8,16 +8,45 @@ import tempfile
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".mts", ".m2ts", ".wmv", ".flv"}
 
 
-def plan_jobs(source, destination, recursive=False, extension="mkv"):
+def processing_names(args):
+    names = []
+    if args.denoise_model:
+        names.append("denoise")
+    if args.extra_restoration_models:
+        names.append("restoration")
+    if args.interpolate_model:
+        names.append("interpolation")
+    if args.upscale_model:
+        names.append("upscale")
+    elif args.override_upscale_scale and args.override_upscale_scale != 1:
+        names.append("resize")
+    for enabled, name in ((args.border_detect, "crop"), (args.slomo_mode, "slomo"),
+                          (args.hdr_mode, "hdr"),
+                          (args.start_time is not None or args.end_time is not None, "trim")):
+        if enabled:
+            names.append(name)
+    return names or ["encode"]
+
+
+def output_name(source, extension, operations):
+    return f"{Path(source).stem}_{'_'.join(operations)}.{extension.lstrip('.')}"
+
+
+def plan_jobs(source, destination, recursive=False, extension="mkv", operations=("encode",)):
     source, destination = Path(source).resolve(), Path(destination).resolve()
-    if destination == source or destination.is_relative_to(source):
+    if destination != source and destination.is_relative_to(source):
         raise ValueError("Batch output directory must be outside the input directory")
     files = source.rglob("*") if recursive else source.iterdir()
     inputs = sorted(p for p in files if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES)
     if not inputs:
         raise ValueError("No video files found in input directory")
-    # Keep the input extension in the name so clip.mp4 and clip.mkv never collide.
-    return [(p, destination / p.relative_to(source).parent / (p.name + f".enhanced.{extension}")) for p in inputs]
+    jobs = [(p, destination / p.relative_to(source).parent / output_name(p, extension, operations)) for p in inputs]
+    if len({str(output).casefold() for _, output in jobs}) != len(jobs):
+        raise ValueError("Output names collide; rename input videos with identical stems")
+    input_paths = {str(p.resolve()).casefold() for p in inputs}
+    if any(str(output.resolve()).casefold() in input_paths for _, output in jobs):
+        raise ValueError("An output would overwrite an input video; move existing processed videos or choose another output directory")
+    return jobs
 
 
 def run_jobs(args, ffmpeg_path, jobs):

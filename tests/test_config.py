@@ -111,7 +111,7 @@ output_args=["-metadata", "title=Video with spaces"]
         source.mkdir()
         (source / "clip.mkv").touch()
         jobs = plan_jobs(source, self.root / "out", extension="mp4")
-        self.assertEqual(jobs[0][1].name, "clip.mkv.enhanced.mp4")
+        self.assertEqual(jobs[0][1].name, "clip_encode.mp4")
         with patch("subprocess.run", return_value=argparse.Namespace(returncode=0)) as run, contextlib.redirect_stderr(io.StringIO()):
             args = argparse.Namespace(overwrite=False, output_args=["-metadata", "title=Hello world"])
             self.assertEqual(run_jobs(args, "ffmpeg", jobs), 0)
