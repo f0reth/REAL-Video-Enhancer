@@ -9,3 +9,10 @@ __pycache__/
 build
 dist
 venv
+Python
+bin
+
+mainwindow.py
+REAL-Video-Enhancer.spec
+resources_rc.py
+log.txt
