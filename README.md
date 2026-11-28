@@ -48,7 +48,7 @@ GUI・Qtのインストールは不要です。`python -m backend` でも起動�
 
 ファイル内の相対パスは**その設定ファイルの場所**を基準に解決します。
 CLIで指定した相対パスは実行時の作業フォルダが基準です。
-モデル名（`drunet`など）とPATHで検索する `ffmpeg` はそのまま扱います。
+モデル名（`drunet`、`custom:my-anime`など）とPATHで検索する `ffmpeg` はそのまま扱います。
 Windowsのパスは `'D:\videos'` のようにシングルクォートで囲むとバックスラッシュをエスケープせずに書けます。
 設定名の誤り、型や選択肢の不正、明示したファイルの不存在はエラーになります。
 
@@ -103,6 +103,40 @@ DRUNetは解像度を変えずにノイズを除去します。ノイズレベ�
 - 動画ごとに別プロセスで順番に処理し、失敗しても残りを続行します。
 - 最後に成功・スキップ・失敗件数と失敗ファイルを表示します。1件でも失敗すると終了コードは1です。
 - 一括処理では完了した動画だけを出力先に保存します。失敗した動画の一時出力は削除します。
+
+## アップスケールモデルの取り込み
+
+元ファイルのパスを指定して、モデル保存先へコピーできます。元ファイルは変更しません。
+TensorRT / PyTorch用の `.pth`・`.pt`・`.pkl`・`.safetensors` に対応します。
+
+```powershell
+.venv/Scripts/python.exe REAL-Video-Enhancer.py --import-upscale-model "D:/download/My Anime Model.pth" --model-name my-anime
+.venv/Scripts/python.exe REAL-Video-Enhancer.py --list-models
+.venv/Scripts/python.exe REAL-Video-Enhancer.py -i input.mp4 -o output.mkv --upscale-model custom:my-anime
+```
+
+取り込みコマンドはコピーと登録を行って終了します。動画入力やFFmpegは不要です。
+`--model-name` を省略すると元ファイル名の拡張子を除いた名前になります。
+名前は英数字・`-`・`_`・`.` を使い、先頭は英数字にしてください。
+空白や日本語を含むファイル名には `--model-name` で別名を付けてください。
+Windowsの予約名と末尾の`.`は使用できません。同名モデルの上書きは行いません。
+
+保存先は `[rve].models_dir` または `--models-dir` で指定できます。
+その下の `imported/<名前>/model.<拡張子>` に保存されます。
+別の保存先に取り込んだ場合は、利用・一覧表示時も同じ `models_dir` を指定してください。
+`custom:` が付く名前は組み込みのモデル名と区別され、自動ダウンロードは行いません。
+
+毎回使うモデルは `rve.toml` に設定できます。
+
+```toml
+[render]
+upscale_model = "custom:my-anime"
+```
+
+取り込み時は拡張子・空ファイル・名前の重複を確認します。
+モデルの内部構造やTensorRTへの対応可否は、実際の読み込み・推論時に確認されます。
+すべての学習済みモデルを扱えるわけではなく、既存の推論バックエンドが対応する構造が必要です。
+コピーせず使う場合は `--upscale-model "D:/models/model.pth"` と直接パスを指定する方法も使えます。
 
 ## アニメのアップスケール・補間
 

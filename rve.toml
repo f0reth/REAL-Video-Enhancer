@@ -22,6 +22,7 @@ recursive = false
 # end_time = 10.0
 # denoise_model = "drunet"            # 名前を指定すると初回自動ダウンロード
 # upscale_model = "animejanai-v3"
+# upscale_model = "custom:my-anime"   # --import-upscale-modelで取り込んだ名前
 # interpolate_model = "rife-4.26"     # 使用時は倍率も2以上に設定
 interpolate_factor = 1.0
 extra_restoration_models = []         # 例: ["deh264"]

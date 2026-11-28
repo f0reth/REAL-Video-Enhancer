@@ -80,7 +80,7 @@ def load_config(path, parser):
             result[key] = str((path.parent / value).resolve())
         elif key in MODEL_KEYS:
             def resolve(model):
-                return model if not model or model in CATALOG else str((path.parent / model).resolve())
+                return model if not model or model in CATALOG or model.startswith("custom:") else str((path.parent / model).resolve())
             result[key] = [resolve(model) for model in value] if isinstance(value, list) else resolve(value)
     return result
 

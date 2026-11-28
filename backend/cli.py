@@ -10,14 +10,24 @@ class HandleApplication:
     def __init__(self, argv=None):
         self.exit_code = 0
         self.args = self.handleArguments(argv)
+        if self.args.model_name and not self.args.import_upscale_model:
+            self.parser.error("--model-name requires --import-upscale-model")
         if self.args.show_config:
             import json
             print(json.dumps(vars(self.args), indent=2, ensure_ascii=False))
             return
+        if self.args.import_upscale_model:
+            from .models import import_upscale_model
+            name = import_upscale_model(self.args.import_upscale_model, self.args.models_dir, self.args.model_name)
+            print(f"Imported: {name}")
+            print(f"Use --upscale-model {name}, or set [render] upscale_model = \"{name}\" in rve.toml")
+            return
         if self.args.list_models:
-            from .models import CATALOG
+            from .models import CATALOG, list_imported_models
             for name, (_, task, backends) in CATALOG.items():
                 print(f"{name:18} {task:12} {', '.join(backends)}")
+            for name, path in list_imported_models(self.args.models_dir):
+                print(f"{name:18} {'upscale':12} pytorch, tensorrt  {path}")
             return
         if self.args.version:
             print(__version__)
@@ -219,7 +229,7 @@ class HandleApplication:
         )
         parser.add_argument(
             "--upscale-model",
-            help="Direct path to upscaling model, will automatically upscale if model is valid. (arbitrary scale)",
+            help="Upscale model name, custom:imported-name, or local model path.",
             type=str,
         )
         parser.add_argument(
@@ -472,7 +482,9 @@ class HandleApplication:
         )
         parser.add_argument("--denoise-model", metavar="NAME_OR_PATH", help="Denoising model, e.g. drunet (downloaded automatically)")
         parser.add_argument("--models-dir", default=str(Path(__file__).resolve().parent.parent / "models"), help="Model download and TensorRT engine cache directory")
-        parser.add_argument("--list-models", action="store_true", help="List downloadable models and supported backends")
+        parser.add_argument("--list-models", action="store_true", help="List downloadable and imported models with supported backends")
+        parser.add_argument("--import-upscale-model", metavar="PATH", help="Copy a local PyTorch upscale model into models_dir and exit")
+        parser.add_argument("--model-name", help="Name for the imported model (default: source file stem)")
         parser.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=False, help="Include subdirectories for directory input")
         parser.add_argument("--batch-extension", choices=["mkv", "mp4", "mov", "webm", "avi"], default="mkv", help="Output container extension for directory input")
         config = parser.add_mutually_exclusive_group()
@@ -522,9 +534,9 @@ class HandleApplication:
         try:
             for value, task in [(a.upscale_model, "upscale"), (a.interpolate_model, "interpolate"), (a.denoise_model, "denoise")]:
                 if value:
-                    validate_model(value, task, a.backend)
+                    validate_model(value, task, a.backend, a.models_dir)
             for value in a.extra_restoration_models or []:
-                validate_model(value, "restore", a.backend)
+                validate_model(value, "restore", a.backend, a.models_dir)
         except ValueError as exc:
             self.parser.error(str(exc))
         require(a.scene_detect_model is None or Path(a.scene_detect_model).is_file(), "Scene detection model does not exist")
