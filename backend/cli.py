@@ -32,9 +32,9 @@ class HandleApplication:
         if self.args.list_models:
             from .models import CATALOG, list_imported_models
             for name, (_, task, backends) in CATALOG.items():
-                print(f"{name:18} {task:12} {', '.join(backends)}")
+                print(f"{name:22} {task:12} {', '.join(backends)}")
             for name, path in list_imported_models(self.args.models_dir):
-                print(f"{name:18} {'upscale':12} pytorch, tensorrt  {path}")
+                print(f"{name:22} {'upscale':12} pytorch, tensorrt  {path}")
             return
         if self.args.version:
             print(__version__)

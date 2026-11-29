@@ -7,16 +7,17 @@ import tempfile
 import urllib.request
 import re
 
-BASE_URL = "https://github.com/TNTwise/real-video-enhancer-models/releases/download/models/"
-# name: (file, task, backends)
+RVE_MODELS_URL = "https://github.com/TNTwise/real-video-enhancer-models/releases/download/models/"
+# name: (download URL, task, backends); the URL's last segment is the local filename
 CATALOG = {
-    "drunet": ("drunet_color.pth", "denoise", ("tensorrt", "pytorch")),
-    "scunet": ("scunet_color_real_psnr.pth", "denoise", ("pytorch",)),
-    "dncnn": ("dncnn_color_blind.pth", "denoise", ("pytorch",)),
-    "animejanai-v3": ("2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth", "upscale", ("tensorrt", "pytorch")),
-    "spanimation-v2": ("2x_ModernSpanimationV2.pth", "upscale", ("tensorrt", "pytorch")),
-    "rife-4.26": ("rife4.26.pkl", "interpolate", ("tensorrt", "pytorch")),
-    "deh264": ("deH264_SuperUltraCompact.safetensors", "restore", ("tensorrt", "pytorch")),
+    "drunet": (RVE_MODELS_URL + "drunet_color.pth", "denoise", ("tensorrt", "pytorch")),
+    "scunet": (RVE_MODELS_URL + "scunet_color_real_psnr.pth", "denoise", ("pytorch",)),
+    "dncnn": (RVE_MODELS_URL + "dncnn_color_blind.pth", "denoise", ("pytorch",)),
+    "animejanai-v3": (RVE_MODELS_URL + "2x_AnimeJaNai_HD_V3_Sharp1_Compact_430k.pth", "upscale", ("tensorrt", "pytorch")),
+    "realesr-animevideov3": ("https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth", "upscale", ("tensorrt", "pytorch")),
+    "spanimation-v2": (RVE_MODELS_URL + "2x_ModernSpanimationV2.pth", "upscale", ("tensorrt", "pytorch")),
+    "rife-4.26": (RVE_MODELS_URL + "rife4.26.pkl", "interpolate", ("tensorrt", "pytorch")),
+    "deh264": (RVE_MODELS_URL + "deH264_SuperUltraCompact.safetensors", "restore", ("tensorrt", "pytorch")),
 }
 
 
@@ -87,14 +88,15 @@ def resolve_model(value, task, backend, directory):
     if value not in CATALOG:
         return str(Path(value).resolve())
     directory = Path(directory).resolve()
-    target = directory / CATALOG[value][0]
+    url = CATALOG[value][0]
+    target = directory / url.rsplit("/", 1)[-1]
     if target.is_file() and target.stat().st_size:
         return str(target)
     directory.mkdir(parents=True, exist_ok=True)
     print(f"Downloading {value}: {target.name}", file=sys.stderr)
     temporary = None
     try:
-        with urllib.request.urlopen(BASE_URL + target.name, timeout=60) as response:
+        with urllib.request.urlopen(url, timeout=60) as response:
             with tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False) as output:
                 temporary = Path(output.name)
                 shutil.copyfileobj(response, output)

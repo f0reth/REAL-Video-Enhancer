@@ -26,7 +26,7 @@ denoise_model = "drunet"            # 名前を指定すると初回自動ダウ
 interpolate_model = "rife-4.26"           # 使用時は倍率も2以上に設定
 interpolate_factor = 3.0                  # 補完倍率
 
-upscale_model = "animejanai-v3"
+upscale_model = "realesr-animevideov3"
 # upscale_model = "custom:my-anime"   # --import-upscale-modelで取り込んだ名前
 override_upscale_scale = 2          # アップスケール倍率
 

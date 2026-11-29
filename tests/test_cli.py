@@ -103,6 +103,19 @@ class CLITests(unittest.TestCase):
         self.assertEqual(Path(first).read_bytes(), b"weights")
         download.assert_called_once()
 
+    def test_download_uses_catalog_url_and_filename(self):
+        for name, task, url in [
+            ("drunet", "denoise", "https://github.com/TNTwise/real-video-enhancer-models/releases/download/models/drunet_color.pth"),
+            ("realesr-animevideov3", "upscale", "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth"),
+        ]:
+            with self.subTest(name=name):
+                response = io.BytesIO(b"weights")
+                response.headers = {"Content-Length": "7"}
+                with patch("urllib.request.urlopen", return_value=response) as download, contextlib.redirect_stderr(io.StringIO()):
+                    path = resolve_model(name, task, "tensorrt", self.root)
+                self.assertEqual(download.call_args.args[0], url)
+                self.assertEqual(Path(path).name, url.rsplit("/", 1)[-1])
+
     def test_incomplete_download_is_not_published(self):
         response = io.BytesIO(b"short")
         response.headers = {"Content-Length": "100"}
