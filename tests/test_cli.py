@@ -24,6 +24,33 @@ class CLITests(unittest.TestCase):
         app.args = app.handleArguments(list(args))
         return app
 
+    def test_cancelled_batch_preserves_partial_and_stops(self):
+        destination = self.root / "output.mkv"
+        existing = self.root / "output.partial.mkv"
+        existing.write_bytes(b"previous")
+        def render(*args, **kwargs):
+            import json
+            payload = json.loads(kwargs["input"])
+            Path(payload["args"]["output"]).write_bytes(b"finalized")
+            return argparse.Namespace(returncode=131)
+        with patch("subprocess.run", side_effect=render) as run:
+            with self.assertRaises(KeyboardInterrupt):
+                run_jobs(argparse.Namespace(overwrite=False), "ffmpeg",
+                         [(self.source, destination), (self.source, self.root / "next.mkv")])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(existing.read_bytes(), b"previous")
+        self.assertEqual((self.root / "output.partial.1.mkv").read_bytes(), b"finalized")
+        self.assertFalse(destination.exists())
+        self.assertEqual(list(self.root.glob(".rve-*")), [])
+
+    def test_cancel_before_finalization_does_not_publish_output(self):
+        with patch("subprocess.run", return_value=argparse.Namespace(returncode=130)):
+            with self.assertRaises(KeyboardInterrupt):
+                run_jobs(argparse.Namespace(overwrite=False), "ffmpeg",
+                         [(self.source, self.root / "output.mkv")])
+        self.assertEqual(list(self.root.glob("*.mkv")), [])
+        self.assertEqual(list(self.root.glob(".rve-*")), [])
+
     def test_defaults_and_subtitles(self):
         app = self.parse("--no-merge-subtitles")
         self.assertEqual(app.args.backend, "tensorrt")

@@ -1,4 +1,5 @@
 import queue
+from threading import Event
 import sys
 from abc import ABC, abstractmethod
 import os
@@ -77,6 +78,7 @@ class FFmpegRead(Buffer):
             stderr=subprocess.DEVNULL,
         )
         self.readQueue = queue.Queue(maxsize=25)
+        self.stopped = Event()
 
     def command(self):
 
@@ -131,19 +133,41 @@ class FFmpegRead(Buffer):
         return chunk
 
     def read_frames_into_queue(self):
-        while True:
+        while not self.stopped.is_set():
             chunk = self.read_frame()
             if chunk is None:
                 break
             frame = Frame(self.backend, self.width, self.height, self.device, self.gpu_id, self.hdr_mode, self.dtype)
             frame.set_frame_bytes(chunk)
-            self.readQueue.put(frame)
+            while not self.stopped.is_set():
+                try:
+                    self.readQueue.put(frame, timeout=0.1)
+                    break
+                except queue.Full:
+                    pass
+        if self.stopped.is_set():
+            return
         if self.readProcess.wait() != 0:
             raise RuntimeError("FFmpeg failed to decode input video")
-        self.readQueue.put(None)
+        while not self.stopped.is_set():
+            try:
+                self.readQueue.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                pass
 
     def get(self) -> Frame:
-        return self.readQueue.get()
+        while not self.stopped.is_set():
+            try:
+                return self.readQueue.get(timeout=0.1)
+            except queue.Empty:
+                pass
+        return None
+
+    def stop(self):
+        self.stopped.set()
+        if self.readProcess.poll() is None:
+            self.readProcess.terminate()
 
     def close(self):
         self.readProcess.stdout.close()

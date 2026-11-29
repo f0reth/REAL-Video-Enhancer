@@ -216,6 +216,10 @@ class subprocess_popen_without_terminal(subprocess.Popen):
         if PLATFORM == "win32":
                 kwargs["startupinfo"] = subprocess.STARTUPINFO()
                 kwargs["startupinfo"].dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        if PLATFORM == "win32":
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
         super().__init__(*args, **kwargs)
 
 class CudaChecker:

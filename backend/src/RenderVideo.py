@@ -1,5 +1,6 @@
 from threading import Thread
 import os
+import signal
 import subprocess
 import math
 from time import sleep, time
@@ -261,6 +262,14 @@ class Render:
                             outputFrameChunkSize=self.outputFrameChunkSize)
             targets.append(mpv.write_out_frames)
         threads = [Thread(target=guarded, args=(target,), daemon=True) for target in targets]
+        cancelled = False
+        def cancel(signum, frame):
+            nonlocal cancelled
+            if not cancelled:
+                cancelled = True
+                log("Cancelling: finishing the current frame and finalizing output...")
+                self.readBuffer.stop()
+        previous_handler = signal.signal(signal.SIGINT, cancel)
         try:
             for thread in threads:
                 thread.start()
@@ -271,7 +280,15 @@ class Render:
                     pass
             if not errors.empty():
                 raise errors.get()
+            for thread in threads:
+                thread.join()
+            if cancelled:
+                if outputFile and not benchmark and not output_to_mpv:
+                    log(f"Partial output saved: {outputFile}")
+                from ..cancellation import RenderCancelled
+                raise RenderCancelled
         finally:
+            signal.signal(signal.SIGINT, previous_handler)
             self.informationHandler.stopWriting()
             for process in [self.readBuffer.readProcess, self.writeBuffer.writeProcess,
                             mpv.proc if mpv else None]:

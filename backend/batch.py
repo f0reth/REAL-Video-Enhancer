@@ -1,6 +1,7 @@
 """Plan outputs before any processing and isolate each video's GPU resources."""
 from pathlib import Path
 import json
+import signal
 import subprocess
 import sys
 import tempfile
@@ -65,11 +66,28 @@ def run_jobs(args, ffmpeg_path, jobs):
             values = vars(args).copy()
             values.update(input=str(source), output=str(temporary), overwrite=True)
             try:
-                result = subprocess.run(
-                    [sys.executable, "-m", "backend.worker"],
-                    input=json.dumps({"args": values, "ffmpeg_path": ffmpeg_path}),
-                    text=True, cwd=Path(__file__).resolve().parent.parent,
-                )
+                # The worker shares the console and handles Ctrl+C itself.
+                previous_handler = signal.signal(signal.SIGINT, lambda *_: None)
+                try:
+                    result = subprocess.run(
+                        [sys.executable, "-m", "backend.worker"],
+                        input=json.dumps({"args": values, "ffmpeg_path": ffmpeg_path}),
+                        text=True, cwd=Path(__file__).resolve().parent.parent,
+                    )
+                finally:
+                    signal.signal(signal.SIGINT, previous_handler)
+                if result.returncode == 131:
+                    partial = destination.with_name(destination.stem + ".partial" + destination.suffix)
+                    # Do not replace an earlier interrupted output.
+                    index = 1
+                    while partial.exists():
+                        partial = destination.with_name(f"{destination.stem}.partial.{index}{destination.suffix}")
+                        index += 1
+                    temporary.replace(partial)
+                    print(f"Partial output saved: {partial}", file=sys.stderr)
+                    raise KeyboardInterrupt
+                if result.returncode == 130:
+                    raise KeyboardInterrupt
                 if result.returncode:
                     failures.append(str(source))
                 else:

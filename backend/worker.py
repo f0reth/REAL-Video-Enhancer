@@ -3,6 +3,7 @@ import argparse
 import json
 import sys
 from .cli import HandleApplication
+from .cancellation import RenderCancelled
 
 
 def main():
@@ -13,6 +14,8 @@ def main():
     try:
         app.renderVideo()
         return 0
+    except RenderCancelled:
+        return 131  # Finalized partial output; parent publishes it and exits 130.
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
