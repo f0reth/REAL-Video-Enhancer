@@ -235,6 +235,14 @@ class TorchUtils:
 
     @staticmethod
     @torch.inference_mode()
+    def tensor_to_sdr_np(tensor: torch.Tensor) -> np.ndarray:
+        # Match get_np_sdr's float32 arithmetic and round-to-even, including
+        # FP16/HDR inference output. Never modify the inference tensor in place.
+        return (tensor.squeeze(0).permute(1, 2, 0).float().clamp(0, 1)
+                .mul(255).round().to(torch.uint8).contiguous().cpu().numpy())
+
+    @staticmethod
+    @torch.inference_mode()
     def resize_tensor(
         tensor: torch.Tensor,
         new_width: int,

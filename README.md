@@ -260,6 +260,9 @@ model_name = "my-anime"
 
 ## テスト
 
+処理速度の改善内容、測定結果、ベンチマークの再実行手順は
+[性能測定記録](docs/PERFORMANCE.md)を参照してください。
+
 ```powershell
 python -m unittest discover -s tests -v
 ```

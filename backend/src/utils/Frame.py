@@ -165,6 +165,10 @@ class Frame:
         """
         Get the frame as a numpy array in SDR format (H, W, C) with dtype uint8.
         """
+        if self._np is None and self._tensor is not None:
+            # Quantize before downloading: scene detection needs RGB8, not a
+            # full-resolution floating-point CPU copy of the restored frame.
+            return _torch_utils.tensor_to_sdr_np(self._tensor)
         np_frame = self.get_frame_np()
         if np.issubdtype(np_frame.dtype, np.floating):
             # Inference tensors contain normalized RGB, including FP16 output.
@@ -186,10 +190,10 @@ class Frame:
             dtype=self.dtype,
         )
         if self._tensor is not None:
-            new_frame.set_frame_tensor(self._tensor.clone())
-        if self._np is not None:
+            new_frame.set_frame_tensor(self._tensor)
+        elif self._np is not None:
             new_frame.set_frame_np(self._np.copy())
-        if self._bytes is not None:
+        elif self._bytes is not None:
             new_frame.set_frame_bytes(self._bytes)
         return new_frame
     

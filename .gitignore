@@ -13,5 +13,6 @@ venv
 .venv/
 models/
 .test-output/
+.benchmarks/
 ffmpeg_log.txt
 mpv_log.txt

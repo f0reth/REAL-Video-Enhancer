@@ -148,7 +148,9 @@ def resize_image_bytes(image_bytes: bytes, width: int, height: int, target_width
     """
     if target_width == width and target_height == height:
         return image_bytes
-    channels = len(bytes(image_bytes)) / (height * width) # 3 if RGB24/SDR, 6 if RGB48/HDR
+    # tensor_to_frame returns a contiguous ndarray. Inspect its buffer without
+    # copying a full UHD frame merely to determine the pixel depth.
+    channels = memoryview(image_bytes).nbytes / (height * width)
     dtype = np.uint8 if channels == 3  else np.uint16
     # Convert bytes to numpy array
     if target_width < width or target_height < height:

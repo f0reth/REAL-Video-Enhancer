@@ -1,6 +1,4 @@
 import torch
-import gc
-from ...TorchUtils import TorchUtils
 class AnimeSRInferenceHelper:
     def __init__(self, model, scale):
         self.scale = scale
@@ -14,7 +12,6 @@ class AnimeSRInferenceHelper:
 
     def __call__(self, frame: torch.Tensor):
         # fill the queue to render with multiple frames for the model
-        TorchUtils.clear_cache()
         if len(self.frame_cache) == 0:
             height, width = frame.shape[2:]
             self.state = frame.new_zeros(1, 64, height, width)
@@ -29,7 +26,4 @@ class AnimeSRInferenceHelper:
         # remove frame from cache
         self.frame_cache.pop(0)
         self.frame_cache.append(frame)
-        #gc.collect()
         return self.out
-
-            
