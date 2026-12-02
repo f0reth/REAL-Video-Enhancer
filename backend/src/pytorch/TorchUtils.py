@@ -201,17 +201,26 @@ class TorchUtils:
             torch.cuda.reset_max_memory_cached()
     
     @torch.inference_mode()
-    def tensor_to_frame(self, frame: torch.Tensor):
-        # Prepare the tensor
+    def tensor_to_frame(self, frame: torch.Tensor, downscale: int = 1):
+        """Quantize to RGB24/RGB48 on the device and download it.
+
+        An integer downscale averages k x k blocks of the quantized pixels before
+        the download, bit-exact with cv2.INTER_AREA on the downloaded frame.
+        """
+        frame = frame.squeeze(0)
+        if self.hdr_mode:
+            # FP16 overflows at 65535 and has 32-step spacing above 32768.
+            frame = frame.float()
+        frame = frame.clamp(0., 1.).mul(65535.0 if self.hdr_mode else 255.0).round()
+        if downscale > 1:
+            # float32 holds every block sum exactly, including RGB48.
+            frame = F.avg_pool2d(frame.float(), downscale)
+            # OpenCV rounds 2x averages half up and other factors half to even.
+            frame = frame.add_(0.5).floor_() if downscale == 2 else frame.round_()
         tensor = (
-            frame.squeeze(0)
-            .permute(1, 2, 0)
-            .clamp(0., 1.)
-            .mul(65535.0 if self.hdr_mode else 255.0)
-            .round()
+            frame.permute(1, 2, 0)
             .to(torch.uint16 if self.hdr_mode else torch.uint8)
             .contiguous()
-            .detach()
             .cpu()
         )
         if self.use_numpy:

@@ -3,7 +3,7 @@ try:
     import numpy as np
 except ImportError:
     pass
-from .Util import resize_image_np, log
+from .Util import resize_image_bytes, resize_image_np, log
 _pytorch_device = None
 _pytorch_dtype = None
 _pytorch_stream = None
@@ -113,6 +113,17 @@ class Frame:
             self._invalidate_cache("bytes")
 
         return self._bytes
+
+    def get_resized_frame_bytes(self, width: int, height: int) -> Any:
+        """Get the frame bytes at another resolution.
+
+        Integer downscales of device tensors run before the download, so only
+        output-sized pixels leave the GPU. Other sizes are resized on the CPU.
+        """
+        factor = self.width // width
+        if self._tensor is not None and factor > 1 and (width * factor, height * factor) == (self.width, self.height):
+            return _torch_utils.tensor_to_frame(self._tensor, downscale=factor)
+        return resize_image_bytes(self.get_frame_bytes(), self.width, self.height, width, height)
 
     def get_frame_np(self, clear_cache: bool = False) -> Any:
         """

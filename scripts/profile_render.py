@@ -21,7 +21,6 @@ def main():
         parser.error('Pass explicit single-video render arguments after --')
     args.result.parent.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import backend.src.RenderVideo as render_module
     from backend.src.RenderVideo import Render
     from backend.src.FFmpegBuffers import FFmpegWrite
     from backend.src.utils.Frame import Frame
@@ -73,8 +72,8 @@ def main():
             with ExitStack() as patches:
                 patches.enter_context(patch.object(Frame, 'get_frame_bytes',
                     timed('output_conversion', Frame.get_frame_bytes)))
-                patches.enter_context(patch.object(render_module, 'resize_image_bytes',
-                    timed('output_resize', render_module.resize_image_bytes)))
+                patches.enter_context(patch.object(Frame, 'get_resized_frame_bytes',
+                    timed('output_resize', Frame.get_resized_frame_bytes)))
                 original(render)
         finally:
             report['render_worker_seconds'] = time.perf_counter() - start
@@ -96,7 +95,8 @@ def main():
     report.update(exit_code=exit_code, stages=dict(stages),
                   note='Wall times include GPU waits. writer_total overlaps the render worker '
                        'and includes encoder drain. Some backends convert frames inside model calls, '
-                       'so their stage times may overlap.')
+                       'so their stage times may overlap. output_resize includes its own conversion '
+                       'and, for CPU resizes, the nested output_conversion call.')
     args.result.write_text(json.dumps(report, indent=2), encoding='utf-8')
     return exit_code
 

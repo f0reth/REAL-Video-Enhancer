@@ -11,7 +11,7 @@ from .FFmpegBuffers import FFmpegRead, FFmpegWrite, MPVOutput
 from .FFmpeg import InformationWriteOut
 from .utils.Encoders import EncoderSettings
 from .utils.SceneDetect import SceneDetect
-from .utils.Util import log, resize_image_bytes
+from .utils.Util import log
 from .utils.BorderDetect import BorderDetect
 from .utils.VideoInfo import OpenCVInfo
 import numpy as np
@@ -309,17 +309,17 @@ class Render:
         frame_array = cv2.cvtColor(frame_array, cv2.COLOR_BGR2RGB)
         cv2.imwrite("frame.jpg", frame_array)
 
+    def output_bytes(self, frame):
+        """Upscale a frame and return its bytes at the output resolution."""
+        if self.upscaleModel:
+            frame = self.upscaleOption(frame)
+        if self.override_upscale_scale:
+            return frame.get_resized_frame_bytes(self.width * self.override_upscale_scale,
+                                                 self.height * self.override_upscale_scale)
+        return frame.get_frame_bytes()
+
     def render(self):
         frames_rendered = 0
-        """
-        from viztracer import VizTracer
-        tracer = VizTracer()
-        tracer.start()
-        from pyinstrument import Profiler
-        profiler = Profiler()
-        profiler.start()
-        """
-
         while True:
             frame = self.readBuffer.get()
             #self.write_bytes_to_cv2_frame_debug(frame)
@@ -340,48 +340,13 @@ class Render:
                     interpolated_frames = []
 
                 for interpolated_frame in interpolated_frames:
-
-                    if self.upscaleModel:
-                        interpolated_frame = self.upscaleOption(
-                            interpolated_frame
-                        )
-                    if self.override_upscale_scale:
-                        interpolated_frame = resize_image_bytes(interpolated_frame.get_frame_bytes(),
-                                           width=self.width*self.modelScale,
-                                           height=self.height*self.modelScale,
-                                           target_width=self.width*self.override_upscale_scale,
-                                           target_height=self.height*self.override_upscale_scale,)
                     self.informationHandler.setFramesRendered(frames_rendered)
-                    self.writeBuffer.writeQueue.put(interpolated_frame.get_frame_bytes() if type(interpolated_frame) != bytes else interpolated_frame)
-
-
-
-            if self.upscaleModel:
-                frame = self.upscaleOption(
-                    frame
-                )
-
-
-
-            if self.override_upscale_scale:
-                frame = resize_image_bytes(frame.get_frame_bytes(),
-                                           width=self.width*self.modelScale,
-                                           height=self.height*self.modelScale,
-                                           target_width=self.width*self.override_upscale_scale,
-                                           target_height=self.height*self.override_upscale_scale,)
-
+                    self.writeBuffer.writeQueue.put(self.output_bytes(interpolated_frame))
 
             self.informationHandler.setFramesRendered(frames_rendered)
-
-            self.writeBuffer.writeQueue.put(frame.get_frame_bytes() if type(frame) != bytes else frame)
+            self.writeBuffer.writeQueue.put(self.output_bytes(frame))
             frames_rendered += int(self.ceilInterpolateFactor)
         self.writeBuffer.writeQueue.put(None)
-        """
-        tracer.stop()
-        tracer.save()
-        profiler.stop()
-        print(profiler.output_text(unicode=True, color=True))
-        """
 
     def upscalePytorchObject(self, modelPath=None):
         from .pytorch.UpscaleTorch import UpscalePytorch

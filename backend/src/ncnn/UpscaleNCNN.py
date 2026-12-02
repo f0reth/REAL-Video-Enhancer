@@ -4161,7 +4161,7 @@ class UpscaleNCNN:
             sleep(1)
             
         img = self.net.process_bytes(imageChunk.get_frame_bytes(), self.width, self.height, 3)
-        retFrame = Frame(self.backend, self.width, self.height, imageChunk.device, gpu_id=imageChunk.gpu_id, hdr_mode=self.hdr_mode, dtype=imageChunk.dtype)
+        retFrame = Frame(self.backend, self.width * self.scale, self.height * self.scale, imageChunk.device, gpu_id=imageChunk.gpu_id, hdr_mode=self.hdr_mode, dtype=imageChunk.dtype)
         retFrame.set_frame_bytes(img)
         return retFrame
 

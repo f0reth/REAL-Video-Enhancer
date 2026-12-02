@@ -1,7 +1,8 @@
-"""Research benchmark: SDR 2x area downsampling before GPU-to-CPU transfer.
+"""Benchmark integer output downscaling: CPU cv2.INTER_AREA vs the GPU path.
 
-This prototype is not used by the application. It compares quantization then
-OpenCV resizing on the CPU with quantization then 2x area averaging on the GPU.
+"before" downloads the full model output and resizes it with OpenCV.
+"after" is TorchUtils.tensor_to_frame(downscale=...), used by the renderer.
+Outputs must match bit for bit.
 """
 import argparse
 import json
@@ -9,10 +10,15 @@ from pathlib import Path
 
 import cv2
 import torch
-import torch.nn.functional as F
 
 from benchmark_frames import compare
 from backend.src.pytorch.TorchUtils import TorchUtils
+
+CASES = (  # (model output width, height, downscale)
+    (3840, 2160, 2),
+    (7920, 4320, 2),
+    (7680, 4320, 4),
+)
 
 
 def main():
@@ -23,42 +29,40 @@ def main():
     if args.runs < 1:
         parser.error('--runs must be positive')
     if not torch.cuda.is_available():
-        parser.error('This research benchmark requires CUDA')
+        parser.error('This benchmark requires CUDA')
 
     # Only tensor_to_frame is used, without device discovery or new streams.
     utils = TorchUtils.__new__(TorchUtils)
-    utils.hdr_mode = False
     utils.use_numpy = True
     torch.manual_seed(42)
     report = {'torch': torch.__version__, 'gpu': torch.cuda.get_device_name(),
-              'scope': 'SDR, FP16 input, exactly 2x downsampling', 'measurements': {}}
+              'scope': 'FP16 model output', 'measurements': {}}
     with torch.inference_mode():
-        for width, height in ((3840, 2160), (7680, 4320)):
-            tensor = torch.rand((1, 3, height, width), device='cuda', dtype=torch.float16)
+        for hdr in (False, True):
+            utils.hdr_mode = hdr
+            for width, height, factor in CASES:
+                tensor = torch.rand((1, 3, height, width), device='cuda', dtype=torch.float16) * 1.2 - 0.1
 
-            def before():
-                return cv2.resize(utils.tensor_to_frame(tensor), (width // 2, height // 2),
-                                  interpolation=cv2.INTER_AREA)
+                def before():
+                    return cv2.resize(utils.tensor_to_frame(tensor), (width // factor, height // factor),
+                                      interpolation=cv2.INTER_AREA)
 
-            def after():
-                # Preserve the renderer's FP16 quantization before averaging.
-                # OpenCV RGB8 INTER_AREA at exactly 2x rounds half up.
-                quantized = tensor.clamp(0, 1).mul(255).round().float()
-                resized = F.avg_pool2d(quantized, 2).add_(0.5).floor_().to(torch.uint8)
-                return resized[0].permute(1, 2, 0).contiguous().cpu().numpy()
+                def after():
+                    return utils.tensor_to_frame(tensor, downscale=factor)
 
-            result = compare(before, after, torch.cuda.synchronize, args.runs)
-            result['extra_peak_allocated_mib'] = {}
-            for name, operation in (('before', before), ('after', after)):
-                torch.cuda.synchronize()
-                allocated = torch.cuda.memory_allocated()
-                torch.cuda.reset_peak_memory_stats()
-                operation()
-                torch.cuda.synchronize()
-                result['extra_peak_allocated_mib'][name] = (
-                    torch.cuda.max_memory_allocated() - allocated) / 2**20
-            report['measurements'][f'{width}x{height}'] = result
-            print(width, {k: v for k, v in result.items() if k != 'samples_ms'}, flush=True)
+                result = compare(before, after, torch.cuda.synchronize, args.runs)
+                result['extra_peak_allocated_mib'] = {}
+                for name, operation in (('before', before), ('after', after)):
+                    torch.cuda.synchronize()
+                    allocated = torch.cuda.memory_allocated()
+                    torch.cuda.reset_peak_memory_stats()
+                    operation()
+                    torch.cuda.synchronize()
+                    result['extra_peak_allocated_mib'][name] = (
+                        torch.cuda.max_memory_allocated() - allocated) / 2**20
+                key = f"{'hdr' if hdr else 'sdr'}_{width}x{height}_div{factor}"
+                report['measurements'][key] = result
+                print(key, {k: v for k, v in result.items() if k != 'samples_ms'}, flush=True)
     args.result.parent.mkdir(parents=True, exist_ok=True)
     args.result.write_text(json.dumps(report, indent=2), encoding='utf-8')
 
