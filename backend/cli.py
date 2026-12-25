@@ -1,9 +1,16 @@
-import os
 import argparse
+import json
+import math
+import os
+import shutil
 import sys
 from pathlib import Path
-from backend.src.version import __version__
-from backend.src.utils.Util import log
+
+from .batch import output_name, plan_jobs, processing_names, run_jobs
+from .config import parse_with_config, string_array
+from .models import CATALOG, import_upscale_model, list_imported_models, resolve_model, validate_model
+from .src.utils.Encoders import AUDIO_ENCODERS, SUBTITLE_ENCODERS, VIDEO_ENCODERS
+from .src.version import __version__
 
 
 class HandleApplication:
@@ -20,17 +27,14 @@ class HandleApplication:
         if self.args.model_name and not self.args.import_upscale_model:
             self.parser.error("--model-name requires --import-upscale-model")
         if self.args.show_config:
-            import json
             print(json.dumps(vars(self.args), indent=2, ensure_ascii=False))
             return
         if self.args.import_upscale_model:
-            from .models import import_upscale_model
             name = import_upscale_model(self.args.import_upscale_model, self.args.models_dir, self.args.model_name)
             print(f"Imported: {name}")
             print(f"Use --upscale-model {name}, or set [render] upscale_model = \"{name}\" in rve.toml")
             return
         if self.args.list_models:
-            from .models import CATALOG, list_imported_models
             for name, (_, task, backends) in CATALOG.items():
                 print(f"{name:22} {task:12} {', '.join(backends)}")
             for name, path in list_imported_models(self.args.models_dir):
@@ -46,7 +50,6 @@ class HandleApplication:
             self.checkArguments()
         elif not os.path.isfile(self.args.print_video_info):
             self.parser.error("Video does not exist: " + self.args.print_video_info)
-        import shutil
         self.ffmpeg_path = shutil.which(self.args.ffmpeg_path)
         if not self.ffmpeg_path:
             self.parser.error("FFmpeg not found. Install FFmpeg on PATH or set --ffmpeg-path.")
@@ -54,9 +57,7 @@ class HandleApplication:
             from backend.src.utils.VideoInfo import OpenCVInfo, print_video_info
             print_video_info(OpenCVInfo(self.args.print_video_info, ffmpeg_path=self.ffmpeg_path))
             return
-        from .models import resolve_model
         a = self.args
-        from pathlib import Path
         if a.cwd:
             a.cwd = str(Path(a.cwd).resolve())
         if a.scene_detect_model:
@@ -70,65 +71,40 @@ class HandleApplication:
         if a.denoise_model:
             a.extra_restoration_models.insert(0, a.denoise_model)
         if self.jobs is not None:
-            from .batch import run_jobs
             self.exit_code = run_jobs(a, self.ffmpeg_path, self.jobs)
         else:
             self.renderVideo()
 
     def listBackends(self):
-        from backend.src.utils.BackendDetect import (
-            BackendDetect
-        )
-        half_prec_supp = False
-        availableBackends = []
-        printMSG = "RVE Backend Version: " + __version__ + "\n"
-        backendDetect = BackendDetect()
+        from backend.src.utils.BackendDetect import BackendDetect
 
-        tensorrt_ver = backendDetect.get_tensorrt()
-        pytorch_device, pytorch_version = backendDetect.pytorch_device, backendDetect.pytorch_version
-        ncnn_ver = backendDetect.get_ncnn()
-
-        if tensorrt_ver:
-            """
-            checks for tensorrt availability, and the current gpu works with it (if half precision is supported)
-            Trt 10 only supports RTX 20 series and up.
-            Half precision is only availaible on RTX 20 series and up
-            """
-
-            half_prec_supp = backendDetect.get_half_precision()
-            if half_prec_supp:
-                availableBackends.append("tensorrt")
-                printMSG += f"TensorRT Version: {tensorrt_ver}\n"
-            else:
-                printMSG += "ERROR: Cannot use tensorrt backend, as it is not supported on your current GPU"
-
-        if pytorch_device:
-
-            availableBackends.append(f"pytorch ({pytorch_device})")
-            printMSG += f"PyTorch Version: {pytorch_version}\n"
-            half_prec_supp = backendDetect.get_half_precision()
-            pyTorchGpus = backendDetect.get_gpus_torch()
-            for i, gpu in enumerate(pyTorchGpus):
-                printMSG += f"PyTorch GPU {i}: {gpu}\n"
-
-        if ncnn_ver:
-            availableBackends.append("ncnn")
-            ncnnGpus = backendDetect.get_gpus_ncnn()
-            printMSG += f"NCNN Version: 20220729\n"
-            from rife_ncnn_vulkan_python import Rife
-
-            for i, gpu in enumerate(ncnnGpus):
-                printMSG += f"NCNN GPU {i}: {gpu}\n"
-
-        printMSG += f"Half precision support: {half_prec_supp}\n"
-        printMSG += ("Available Backends: " + str(availableBackends))
-        self.printMSG = printMSG
-        print(printMSG)
+        detect = BackendDetect()
+        half_precision = False
+        backends = []
+        print(f"RVE Backend Version: {__version__}")
+        if detect.pytorch_device:
+            half_precision = detect.get_half_precision()
+            if detect.get_tensorrt():
+                # TensorRT 10 needs an RTX 20 series GPU or newer, like half precision.
+                if half_precision:
+                    backends.append("tensorrt")
+                    print(f"TensorRT Version: {detect.get_tensorrt()}")
+                else:
+                    print("ERROR: Cannot use tensorrt backend, as it is not supported on your current GPU")
+            backends.append(f"pytorch ({detect.pytorch_device})")
+            print(f"PyTorch Version: {detect.pytorch_version}")
+            for i, gpu in enumerate(detect.get_gpus_torch()):
+                print(f"PyTorch GPU {i}: {gpu}")
+        if detect.get_ncnn():
+            backends.append("ncnn")
+            print(f"NCNN Version: {detect.get_ncnn()}")
+            for i, gpu in enumerate(detect.get_gpus_ncnn()):
+                print(f"NCNN GPU {i}: {gpu}")
+        print(f"Half precision support: {half_precision}")
+        print(f"Available Backends: {backends}")
 
     def renderVideo(self):
-
         from backend.src.RenderVideo import Render
-
 
         Render(
             # model settings
@@ -171,7 +147,6 @@ class HandleApplication:
             trt_dynamic_shapes=self.args.tensorrt_dynamic_shapes,
             override_upscale_scale=self.args.override_upscale_scale,
             UHD_mode=self.args.uhd_mode,
-            drba=False,
             slomo_mode=self.args.slomo_mode,
             dynamic_scaled_optical_flow=self.args.dynamic_scaled_optical_flow,
             ensemble=self.args.ensemble,
@@ -180,12 +155,6 @@ class HandleApplication:
 
 
     def handleArguments(self, argv=None):
-        """_summary_
-
-        Args:
-            args (_type_): _description_
-
-        """
         parser = argparse.ArgumentParser(
             description="Upscale and interpolate videos without a GUI",
             allow_abbrev=False
@@ -313,21 +282,7 @@ class HandleApplication:
             "--video-encoder-preset",
             help="encoder preset that sets default encoder settings useful for hardware encoders. (Overridden by --encoder-args)",
             default="libx264",
-            choices=[
-                "libx264",
-                "libx265",
-                "vp9",
-                "av1",
-                "prores",
-                "ffv1",
-                "x264_vulkan",
-                "x264_nvenc",
-                "x265_nvenc",
-                "av1_nvenc",
-                "x264_vaapi",
-                "x265_vaapi",
-                "av1_vaapi",
-            ],
+            choices=list(VIDEO_ENCODERS),
             type=str,
         )
         parser.add_argument(
@@ -349,24 +304,14 @@ class HandleApplication:
             "--audio-encoder-preset",
             help="encoder preset that sets default encoder settings. (Overridden by --encoder-args)",
             default="copy_audio",
-            choices=[
-                "aac",
-                "libmp3lame",
-                "opus",
-                "copy_audio",
-            ],
+            choices=list(AUDIO_ENCODERS),
             type=str,
         )
         parser.add_argument(
             "--subtitle-encoder-preset",
             help="encoder preset that sets default encoder settings",
             default="copy_subtitle",
-            choices=[
-                "srt",
-                "ass",
-                "webvtt",
-                "copy_subtitle",
-            ],
+            choices=list(SUBTITLE_ENCODERS),
             type=str,
         )
         parser.add_argument(
@@ -376,7 +321,6 @@ class HandleApplication:
             type=str,
         )
 
-        from .config import string_array
         parser.add_argument("--encoder-args", type=string_array, default=[], help="JSON array replacing FFmpeg encoder/pixel format settings")
         parser.add_argument("--output-args", type=string_array, default=[], help="JSON array of additional FFmpeg output options")
         parser.add_argument(
@@ -500,12 +444,9 @@ class HandleApplication:
         config.add_argument("--no-config", action="store_true", help="Use built-in defaults without reading a file")
         parser.add_argument("--show-config", action="store_true", help="Print effective settings as JSON and exit")
         self.parser = parser
-        from .config import parse_with_config
         return parse_with_config(parser, list(sys.argv[1:] if argv is None else argv))
 
     def checkArguments(self):
-        from pathlib import Path
-        import math
         a = self.args
         def require(condition, message):
             if not condition:
@@ -515,12 +456,10 @@ class HandleApplication:
         require(a.input is not None, "--input is required")
         require(Path(a.input).exists(), "Input video or directory does not exist")
         self.jobs = None
-        from .batch import processing_names, output_name
         operations = processing_names(a)
         if Path(a.input).is_dir():
             require(a.output is not None, "Directory input requires an output directory")
             require(not a.benchmark and not a.output_to_mpv, "Directory input cannot be combined with benchmark or mpv")
-            from .batch import plan_jobs
             try:
                 self.jobs = plan_jobs(a.input, a.output, a.recursive, a.batch_extension, operations)
             except ValueError as exc:
@@ -547,7 +486,6 @@ class HandleApplication:
                 "--interpolate-factor must be finite and at least 1")
         require((a.interpolate_factor > 1) == bool(a.interpolate_model),
                 "Use --interpolate-model together with --interpolate-factor greater than 1")
-        from .models import validate_model
         try:
             for value, task in [(a.upscale_model, "upscale"), (a.interpolate_model, "interpolate"), (a.denoise_model, "denoise")]:
                 if value:
@@ -567,6 +505,8 @@ class HandleApplication:
         require(a.end_time is None or a.end_time > (a.start_time or 0),
                 "--end-time must be greater than --start-time")
         require(not (a.backend == "ncnn" and a.hdr_mode), "NCNN does not support HDR")
+        require(not (a.backend == "directml" and a.hdr_mode and a.upscale_model),
+                "DirectML does not support HDR upscaling")
         require(not (a.backend == "directml" and a.interpolate_model),
                 "DirectML does not support interpolation")
         require(1 <= a.tensorrt_opt_profile <= 5, "TensorRT optimization profile must be 1–5")

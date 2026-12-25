@@ -24,50 +24,16 @@ SOFTWARE.
 
 import sys
 import os
-from ..utils.Util import suppress_stdout_stderr, warnAndLog, log
+from ..utils.Util import log, suppress_stdout_stderr
 from ..version import __version__
 import time
 with suppress_stdout_stderr():
     import torch
     import torch_tensorrt
     import tensorrt as trt
-    from torch._export.converter import TS2EPConverter
-    from torch.export.exported_program import ExportedProgram
     from .TorchUtils import TorchUtils
 
-def _normalize_example_inputs(example_inputs):
-    # Accept torch.Tensor or sequence of tensors; always return a tuple of args
-    if isinstance(example_inputs, torch.Tensor):
-        return (example_inputs,)
-    # If already a list/tuple
-    if len(example_inputs) == 1 and isinstance(example_inputs[0], torch.Tensor):
-        return (example_inputs[0],)
-    return tuple(example_inputs)
-
-def torchscript_to_dynamo(
-    model: torch.ScriptModule, example_inputs
-) -> ExportedProgram:
-    """Converts a TorchScript module to a Dynamo program."""
-    sample_args = _normalize_example_inputs(example_inputs)
-    traced = torch.jit.trace(model, sample_args)
-    return TS2EPConverter(traced, sample_args=sample_args, sample_kwargs=None).convert()
-
-def nnmodule_to_dynamo(
-    model: torch.nn.Module, example_inputs: list[torch.Tensor], dynamic_shapes=None
-) -> ExportedProgram:
-    """Converts a nn.Module to a Dynamo program."""
-    return torch.export.export(
-        model, tuple(example_inputs), dynamic_shapes=dynamic_shapes
-    )
-
-"""onnx_support = True
-try:
-    import onnx
-except ImportError:
-    onnx_support = False"""
-
-
-class TorchTensorRTHandler: 
+class TorchTensorRTHandler:
     """
     Args:
         trt_workspace_size (int): The workspace size to use when compiling models using TensorRT. Defaults to 0.
@@ -90,7 +56,7 @@ class TorchTensorRTHandler:
         debug: bool = False,
         trt_optimization_level: int = 3,
         trt_workspace_size: int = 0,
-        
+
     ):
         self.tensorrt_version = trt.__version__  # can just grab version from here instead of importing trt and torch trt in all related files
         self.torch_tensorrt_version = torch_tensorrt.__version__
@@ -104,7 +70,7 @@ class TorchTensorRTHandler:
         cleared_models = False
         if os.path.exists(self.model_parent_path):
             for model in os.listdir(self.model_parent_path):
-                
+
                 if not self.trt_path_appendix.lower() in model.lower() and "tensorrt" in model.lower():
                     model_path = os.path.join(self.model_parent_path, model)
                     try:
@@ -115,10 +81,12 @@ class TorchTensorRTHandler:
                         log(f"Failed to remove {model_path}: {e}")
             if cleared_models:
                 print("Cleared old TensorRT models...", file=sys.stderr)
-    
-    
 
-    def grid_sample_decomp(self, exported_program):
+
+
+    @staticmethod
+    def enable_grid_sample_modes():
+        """Register the integer interpolation modes that exported grid_sample calls use."""
         from torch_tensorrt.dynamo.conversion.impl.grid import GridSamplerInterpolationMode
         GridSamplerInterpolationMode.update(
             {
@@ -127,13 +95,13 @@ class TorchTensorRTHandler:
                 2: trt.InterpolationMode.CUBIC,
             }
         )
-        return exported_program
+
+    def engine_path(self, trt_engine_name: str) -> str:
+        return os.path.join(self.model_parent_path, trt_engine_name + self.trt_path_appendix)
 
     def check_engine_exists(self, trt_engine_name: str) -> bool:
         """Checks if a TensorRT engine exists at the specified path."""
-        trt_engine_name += self.trt_path_appendix
-        trt_engine_path = os.path.join(self.model_parent_path, trt_engine_name)
-        return os.path.exists(trt_engine_path)
+        return os.path.exists(self.engine_path(trt_engine_name))
 
     def build_engine(
         self,
@@ -144,26 +112,24 @@ class TorchTensorRTHandler:
         trt_engine_name: str,
         trt_multi_precision_engine: bool = False,
         dynamic_shapes: dict | None = None,
-        
+
     ):
         """
         Returns a Torch TensorRT engine built from the provided model.
         """
         start_time = time.time()
-        trt_engine_name += self.trt_path_appendix
         TorchUtils.clear_cache()
-        """Builds a TensorRT engine from the provided model."""
         print(
-            f"Building TensorRT engine {os.path.basename(trt_engine_name)}. This may take a while...",
+            f"Building TensorRT engine {os.path.basename(self.engine_path(trt_engine_name))}. This may take a while...",
             file=sys.stderr,
         )
-        
+
         with suppress_stdout_stderr():
-            exported_program = nnmodule_to_dynamo(model, example_inputs, dynamic_shapes=dynamic_shapes)
+            exported_program = torch.export.export(model, tuple(example_inputs), dynamic_shapes=dynamic_shapes)
             TorchUtils.clear_cache()
 
-            exported_program = self.grid_sample_decomp(exported_program)
-            
+            self.enable_grid_sample_modes()
+
             model_trt = torch_tensorrt.dynamo.compile(
                 exported_program,
                 tuple(example_inputs),
@@ -178,7 +144,7 @@ class TorchTensorRTHandler:
                 optimization_level=self.optimization_level,
                 #tiling_optimization_level="full",
             )
-        
+
         print(
             f"TensorRT engine built in {time.time() - start_time:.2f} seconds.",
             file=sys.stderr,
@@ -188,8 +154,7 @@ class TorchTensorRTHandler:
 
     def save_engine(self, trt_engine: torch.jit.ScriptModule, trt_engine_name: str, example_inputs: list[torch.Tensor]):
         """Saves a TensorRT engine to the specified path."""
-        trt_engine_name += self.trt_path_appendix
-        trt_engine_path = os.path.join(self.model_parent_path, trt_engine_name)
+        trt_engine_path = self.engine_path(trt_engine_name)
 
         torch_tensorrt.save(
                 trt_engine,
@@ -201,9 +166,7 @@ class TorchTensorRTHandler:
 
     def load_engine(self, trt_engine_name: str) -> torch.jit.ScriptModule:
         """Loads a TensorRT engine from the specified path."""
-        
-        trt_engine_name += self.trt_path_appendix
-        trt_engine_path = os.path.join(self.model_parent_path, trt_engine_name)
+
+        trt_engine_path = self.engine_path(trt_engine_name)
         print(f"Loading TensorRT engine from {trt_engine_path}.", file=sys.stderr)
         return torch.jit.load(trt_engine_path).eval()
-

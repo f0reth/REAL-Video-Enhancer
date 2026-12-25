@@ -1,20 +1,18 @@
-from threading import Thread
+"""Run one video through inference and FFmpeg."""
+import math
 import os
 import signal
 import subprocess
-import math
-from time import sleep, time
-import sys
-import cv2
+from queue import Empty, Queue
+from threading import Thread
 
-from .FFmpegBuffers import FFmpegRead, FFmpegWrite, MPVOutput
+from ..cancellation import RenderCancelled
 from .FFmpeg import InformationWriteOut
-from .utils.Encoders import EncoderSettings
+from .FFmpegBuffers import FFmpegRead, FFmpegWrite, MPVOutput
+from .utils.BorderDetect import BorderDetect
 from .utils.SceneDetect import SceneDetect
 from .utils.Util import log
-from .utils.BorderDetect import BorderDetect
 from .utils.VideoInfo import OpenCVInfo
-import numpy as np
 
 
 class Render:
@@ -26,11 +24,11 @@ class Render:
         outputFile: str,
         # backend settings
         backend="pytorch",
-        device="default",
+        device="auto",
         precision="float16",
         pytorch_gpu_id: int = 0,
         ncnn_gpu_id: int = 0,
-        cwd: str = os.getcwd(),
+        cwd: str | None = None,
         # model settings
         upscaleModel=None,
         interpolateModel=None,
@@ -38,9 +36,8 @@ class Render:
         extraRestorationModels=None,
         sceneDetectModel: str = None,
         tile_size=None,
-        drba=False,
         # ffmpeg settings
-        ffmpeg_path: str = "./bin/ffmpeg",
+        ffmpeg_path: str = "ffmpeg",
         start_time=None,
         end_time=None,
         encoder_args: list[str] | None = None,
@@ -70,48 +67,34 @@ class Render:
     ):
         self.inputFile = inputFile
         self.backend = backend
+        self.uses_torch = backend in ("pytorch", "tensorrt")
         self.upscaleModel = upscaleModel
         self.interpolateModel = interpolateModel
         self.tilesize = tile_size
         self.device = device
         self.precision = precision
         self.interpolateFactor = interpolateFactor
-        # max timestep is a hack to make sure ncnn cache frames too early, and ncnn breaks if i modify the code at all so ig this is what we are doing
-        # also used to help with performace and caching
+        self.ceilInterpolateFactor = math.ceil(interpolateFactor)
+        # Last timestep of each frame pair; NCNN and GMFSS advance their caches on it.
         self.maxTimestep = (interpolateFactor - 1) / interpolateFactor
-        self.ceilInterpolateFactor = math.ceil(self.interpolateFactor)
-
-        # self.setupRender = self.returnFrame  # set it to not convert the bytes to array by default, and just pass chunk through
-        self.setupFrame0 = None
         self.interpolateOption = None
         self.upscaleOption = None
-        self.drba = drba
         self.sceneDetectModelPath = sceneDetectModel
         self.sceneDetectMethod = sceneDetectMethod
-        self.sceneDetectSensitivty = sceneDetectSensitivity
+        self.sceneDetectSensitivity = sceneDetectSensitivity
         self.trt_optimization_level = trt_optimization_level
-        self.uncacheNextFrame = False
+        self.trt_dynamic_shapes = trt_dynamic_shapes
         self.UHD_mode = UHD_mode
         self.dynamic_scaled_optical_flow = dynamic_scaled_optical_flow
         self.ensemble = ensemble
         self.pytorch_gpu_id = pytorch_gpu_id
         self.ncnn_gpu_id = ncnn_gpu_id
-        self.outputFrameChunkSize = None
+        self.gpu_id = pytorch_gpu_id if self.uses_torch else ncnn_gpu_id
         self.hdr_mode = hdr_mode
-        self.override_upscale_scale = override_upscale_scale
-        self.trt_dynamic_shapes = trt_dynamic_shapes
-        self.extraRestorationModels = []
 
-        if cwd:
-            log("Working Directory: " + cwd)
-        else:
-            cwd = os.getcwd()
-            log("No Working Directory specified, using current directory: " + cwd)
         videoInfo = OpenCVInfo(input_file=inputFile, start_time=start_time, end_time=end_time, ffmpeg_path=ffmpeg_path)
-
         if not videoInfo.is_valid_video():
             raise ValueError("Input video is not valid!")
-
         if start_time is None:
             start_time = 0
         if end_time is None:
@@ -119,100 +102,43 @@ class Render:
         if end_time <= start_time:
             raise ValueError("Selected time range is outside the input video")
 
+        # Models are built for the cropped size, so borders must be detected first.
         self.width, self.height = videoInfo.get_width_x_height()
-        self.originalWidth = self.width
-        self.originalHeight = self.height
-        input_pix_fmt = videoInfo.get_pixel_format()
-        self.borderX = 0
-        self.borderY = 0  # set borders for cropping automatically to 0, will be overwritten if borders are detected
-        self.totalInputFrames = videoInfo.get_total_frames()
-        self.totalOutputFrames = int(
-            self.totalInputFrames * self.ceilInterpolateFactor
-        )
-        self.fps = videoInfo.get_fps()
-        color_space = videoInfo.get_color_space()
-        color_primaries = videoInfo.get_color_primaries()
-        color_transfer = videoInfo.get_color_transfer()
-
-        video_encoder = EncoderSettings(video_encoder_preset)
-        audio_encoder = EncoderSettings(audio_encoder_preset, type="audio")
-        subtitle_encoder = EncoderSettings(subtitle_encoder_preset, type="subtitle")
-
-        if border_detect:  # border detect has to be put before everything, to overwrite the width and height
-            print("Detecting borders", file=sys.stderr)
-            borderDetect = BorderDetect(inputFile=self.inputFile, ffmpeg_path=ffmpeg_path)
-            self.width, self.height, self.borderX, self.borderY = (
-                borderDetect.getBorders()
-            )
-            log(
-                f"Detected borders: Width,Height:{self.width}x{self.height}, X,Y: {self.borderX}x{self.borderY}"
-            )
+        borderX = borderY = 0
+        if border_detect:
+            log("Detecting borders")
+            self.width, self.height, borderX, borderY = BorderDetect(inputFile, ffmpeg_path).getBorders()
+            log(f"Detected borders: Width,Height:{self.width}x{self.height}, X,Y: {borderX}x{borderY}")
+        fps = videoInfo.get_fps()
+        totalOutputFrames = videoInfo.get_total_frames() * self.ceilInterpolateFactor
 
         log("Using backend: " + self.backend)
-        # upscale has to be called first to get the scale of the upscale model
-        if upscaleModel:
-            self.setupUpscale()
-            self.upscaleOption.hotUnload()  # unload model to free up memory for trt enging building
-            log("Using Upscaling Model: " + self.upscaleModel)
-        else:
-            self.upscaleTimes = 1  # if no upscaling, it will default to 1
-            self.modelScale = 1
+        self.setupModels(extraRestorationModels or [])
+        self.outputScale = override_upscale_scale or self.modelScale
 
-
-
-        if extraRestorationModels:
-            for model in extraRestorationModels:
-                extraRestoration = self.setupExtraRestoration(model)
-                if extraRestoration:
-                    if self.backend in ("pytorch", "tensorrt") and extraRestoration.getScale() != 1:
-                        raise ValueError("Restoration and denoising models must have scale 1")
-                    log("Using Extra Restoration Model: " + model)
-                    self.extraRestorationModels.append(extraRestoration)
-                    extraRestoration.hotUnload()  # unload model to free up memory for trt enging building
-
-
-        if interpolateModel:
-            self.setupInterpolate()
-            log("Using Interpolation Model: " + self.interpolateModel)
-
-        if upscaleModel: # load model after interpolation model is loaded, this saves on vram if the user builds 2 separate engines
-            self.upscaleOption.hotReload()
-
-        for extraRestoration in self.extraRestorationModels:
-            extraRestoration.hotReload()
-
-        if self.modelScale and self.override_upscale_scale:
-            if int(self.modelScale) == int(self.override_upscale_scale):
-                log("Override upscale scale is set to the same value as the model scale, this will not change the output resolution.")
-                self.override_upscale_scale = False
-
-        log(f"Upscale Times: {self.override_upscale_scale if self.override_upscale_scale else self.upscaleTimes}")
+        log(f"Upscale Times: {self.outputScale}")
         log(f"Interpolate Factor: {self.interpolateFactor}")
-        log(f"Total Output Frames: {self.totalOutputFrames}")
-        log("Model Scale: " + str(self.modelScale))
-        log("HDR Mode: " + str(hdr_mode))
+        log(f"Total Output Frames: {totalOutputFrames}")
+        log(f"Model Scale: {self.modelScale}")
+        log(f"HDR Mode: {hdr_mode}")
 
-        self.readBuffer = FFmpegRead(  # input width
+        self.readBuffer = FFmpegRead(
             inputFile=inputFile,
             width=self.width,
             height=self.height,
             start_time=start_time,
             end_time=end_time,
-            fps=self.fps,
-            borderX=self.borderX,
-            borderY=self.borderY,
+            fps=fps,
+            borderX=borderX,
+            borderY=borderY,
             hdr_mode=hdr_mode,
             backend=self.backend,
             device=self.device,
-            gpu_id=self.pytorch_gpu_id if self.backend in ["pytorch","tensorrt"] else self.ncnn_gpu_id,
+            gpu_id=self.gpu_id,
             dtype=self.precision,
-            color_space=color_space,
-            color_primaries=color_primaries,
-            color_transfer=color_transfer,
-            input_pixel_format=input_pix_fmt,
+            input_pixel_format=videoInfo.get_pixel_format(),
             ffmpeg_path=ffmpeg_path,
         )
-
         self.writeBuffer = FFmpegWrite(
             inputFile=inputFile,
             outputFile=outputFile,
@@ -220,7 +146,7 @@ class Render:
             height=self.height,
             start_time=start_time,
             end_time=end_time,
-            fps=self.fps,
+            fps=fps,
             crf=crf,
             audio_bitrate=audio_bitrate,
             pixelFormat=pixelFormat,
@@ -229,47 +155,52 @@ class Render:
             output_args=output_args,
             benchmark=benchmark,
             slowmo_mode=slomo_mode,
-            upscaleTimes=self.upscaleTimes if not self.override_upscale_scale else self.override_upscale_scale,
+            upscaleTimes=self.outputScale,
             interpolateFactor=self.interpolateFactor,
-            ceilInterpolateFactor=self.ceilInterpolateFactor,
-            video_encoder=video_encoder,
-            audio_encoder=audio_encoder,
-            subtitle_encoder=subtitle_encoder,
+            video_encoder=video_encoder_preset,
+            audio_encoder=audio_encoder_preset,
+            subtitle_encoder=subtitle_encoder_preset,
             mpv_output=output_to_mpv,
             hdr_mode=hdr_mode,
             merge_subtitles=merge_subtitles,
-            color_space=color_space,
-            color_primaries=color_primaries,
-            color_transfer=color_transfer,
+            color_space=videoInfo.get_color_space(),
+            color_primaries=videoInfo.get_color_primaries(),
+            color_transfer=videoInfo.get_color_transfer(),
             ffmpeg_path=ffmpeg_path,
-            ffmpeg_log_file=os.path.join(cwd, "ffmpeg_log.txt"),
+            ffmpeg_log_file=os.path.join(cwd or os.getcwd(), "ffmpeg_log.txt"),
         )
+        self.mpv = MPVOutput(self.writeBuffer) if output_to_mpv else None
+        self.informationHandler = InformationWriteOut(totalOutputFrames)
 
-        self.informationHandler = InformationWriteOut(self.totalOutputFrames)
+        if self.runWorkers():
+            if not benchmark and not output_to_mpv:
+                log(f"Partial output saved: {outputFile}")
+            raise RenderCancelled
 
-        from queue import Queue, Empty
+    def runWorkers(self) -> bool:
+        """Run all workers to completion; return whether Ctrl+C cut the input short."""
         errors = Queue()
+
         def guarded(target):
             try:
                 target()
             except BaseException as exc:
                 errors.put(exc)
+
         targets = [self.render, self.readBuffer.read_frames_into_queue,
                    self.writeBuffer.write_out_frames, self.informationHandler.writeOutInformation]
-        mpv = None
-        if output_to_mpv:
-            mpv = MPVOutput(self.writeBuffer, width=self.width*self.upscaleTimes,
-                            height=self.height*self.upscaleTimes, fps=self.fps*self.interpolateFactor,
-                            outputFrameChunkSize=self.outputFrameChunkSize)
-            targets.append(mpv.write_out_frames)
+        if self.mpv:
+            targets.append(self.mpv.write_out_frames)
         threads = [Thread(target=guarded, args=(target,), daemon=True) for target in targets]
         cancelled = False
+
         def cancel(signum, frame):
             nonlocal cancelled
             if not cancelled:
                 cancelled = True
                 log("Cancelling: finishing the current frame and finalizing output...")
                 self.readBuffer.stop()
+
         previous_handler = signal.signal(signal.SIGINT, cancel)
         try:
             for thread in threads:
@@ -281,18 +212,12 @@ class Render:
                     pass
             if not errors.empty():
                 raise errors.get()
-            for thread in threads:
-                thread.join()
-            if cancelled:
-                if outputFile and not benchmark and not output_to_mpv:
-                    log(f"Partial output saved: {outputFile}")
-                from ..cancellation import RenderCancelled
-                raise RenderCancelled
+            return cancelled
         finally:
             signal.signal(signal.SIGINT, previous_handler)
             self.informationHandler.stopWriting()
             for process in [self.readBuffer.readProcess, self.writeBuffer.writeProcess,
-                            mpv.proc if mpv else None]:
+                            self.mpv.proc if self.mpv else None]:
                 if process is not None and process.poll() is None:
                     process.terminate()
                     try:
@@ -301,56 +226,58 @@ class Render:
                         process.kill()
                         process.wait()
 
-    def write_bytes_to_cv2_frame_debug(self, frame):
-        # Convert the byte array to a numpy array
-        frame_array = np.frombuffer(frame, dtype=np.uint8)
-        # Reshape the array to the correct dimensions
-        frame_array = frame_array.reshape((self.height, self.width, 3))
-        # Convert the BGR image to RGB
-        frame_array = cv2.cvtColor(frame_array, cv2.COLOR_BGR2RGB)
-        cv2.imwrite("frame.jpg", frame_array)
-
     def output_bytes(self, frame):
         """Upscale a frame and return its bytes at the output resolution."""
-        if self.upscaleModel:
+        if self.upscaleOption:
             frame = self.upscaleOption(frame)
-        if self.override_upscale_scale:
-            return frame.get_resized_frame_bytes(self.width * self.override_upscale_scale,
-                                                 self.height * self.override_upscale_scale)
+        if self.outputScale != self.modelScale:
+            return frame.get_resized_frame_bytes(self.width * self.outputScale, self.height * self.outputScale)
         return frame.get_frame_bytes()
 
     def render(self):
         frames_rendered = 0
-        while True:
-            frame = self.readBuffer.get()
-            #self.write_bytes_to_cv2_frame_debug(frame)
-            if frame is None:
-                self.informationHandler.stopWriting()
-                break
-
+        while (frame := self.readBuffer.get()) is not None:
             for extraRestoration in self.extraRestorationModels:
                 frame = extraRestoration(frame)
 
-            if self.interpolateModel:
-                sceneDetect = self.sceneDetect.detect(frame)
-                interpolated_frames = self.interpolateOption(
-                    img1=frame,
-                    transition=sceneDetect,
-                )
-                if interpolated_frames is None:
-                    interpolated_frames = []
-
-                for interpolated_frame in interpolated_frames:
-                    self.informationHandler.setFramesRendered(frames_rendered)
+            self.informationHandler.setFramesRendered(frames_rendered)
+            if self.interpolateOption:
+                transition = self.sceneDetect.detect(frame)
+                for interpolated_frame in self.interpolateOption(img1=frame, transition=transition):
                     self.writeBuffer.writeQueue.put(self.output_bytes(interpolated_frame))
 
-            self.informationHandler.setFramesRendered(frames_rendered)
             self.writeBuffer.writeQueue.put(self.output_bytes(frame))
-            frames_rendered += int(self.ceilInterpolateFactor)
+            frames_rendered += self.ceilInterpolateFactor
+        self.informationHandler.stopWriting()
         self.writeBuffer.writeQueue.put(None)
 
-    def upscalePytorchObject(self, modelPath=None):
+    def setupModels(self, extraRestorationModels):
+        """Load every model, unloading finished ones while the next TensorRT engine is built."""
+        self.modelScale = 1
+        self.extraRestorationModels = []
+        if self.upscaleModel:
+            log("Using Upscaling Model: " + self.upscaleModel)
+            self.setupUpscale()
+            self.upscaleOption.hotUnload()
+
+        for model in extraRestorationModels:
+            log("Using Extra Restoration Model: " + model)
+            restoration = self.setupExtraRestoration(model)
+            self.extraRestorationModels.append(restoration)
+            restoration.hotUnload()
+
+        if self.interpolateModel:
+            log("Using Interpolation Model: " + self.interpolateModel)
+            self.setupInterpolate()
+
+        if self.upscaleOption:
+            self.upscaleOption.hotReload()
+        for restoration in self.extraRestorationModels:
+            restoration.hotReload()
+
+    def upscalePytorchObject(self, modelPath):
         from .pytorch.UpscaleTorch import UpscalePytorch
+
         return UpscalePytorch(
             modelPath,
             device=self.device,
@@ -362,93 +289,82 @@ class Render:
             gpu_id=self.pytorch_gpu_id,
             trt_optimization_level=self.trt_optimization_level,
             hdr_mode=self.hdr_mode,
-            trt_static_shape= not self.trt_dynamic_shapes,
+            trt_static_shape=not self.trt_dynamic_shapes,
         )
 
-    def upscaleNCNNObject(self, scale=None, modelPath=None):
+    def upscaleNCNNObject(self, modelPath, scale):
         from .ncnn.UpscaleNCNN import UpscaleNCNN
-        path, last_folder = os.path.split(modelPath)
-        modelPath = os.path.join(path, last_folder, last_folder)
+
         return UpscaleNCNN(
-            modelPath=modelPath,
+            modelPath=os.path.join(modelPath, os.path.basename(modelPath)),
             num_threads=1,
-            scale=self.upscaleTimes if scale is None else scale,
-            gpuid=self.ncnn_gpu_id,  # might have this be a setting
+            scale=scale,
+            gpuid=self.ncnn_gpu_id,
             width=self.width,
             height=self.height,
             tilesize=self.tilesize,
         )
-    def upscaleONNXObject(self, scale=None, modelPath=None):
-        from .onnx.UpscaleONNX import UpscaleONNX
-        return UpscaleONNX(
-            modelPath=modelPath,
-            deviceID=self.pytorch_gpu_id,
-            precision=self.precision,
-            width=self.width,
-            height=self.height,
-            scale=self.upscaleTimes if scale is None else scale,
-            hdr_mode=self.hdr_mode,
-        )
-
 
     def setupExtraRestoration(self, modelPath):
-        log("Setting up Extra Restoration")
-        if self.backend == "pytorch" or self.backend == "tensorrt":
-            return self.upscalePytorchObject(modelPath)
-
-        if self.backend == "ncnn":
-            return self.upscaleNCNNObject(scale=1, modelPath=modelPath)
+        if not self.uses_torch:  # DirectML restoration is rejected by the CLI
+            return self.upscaleNCNNObject(modelPath, scale=1)
+        restoration = self.upscalePytorchObject(modelPath)
+        if restoration.getScale() != 1:
+            raise ValueError("Restoration and denoising models must have scale 1")
+        return restoration
 
     def setupUpscale(self):
-        log("Setting up Upscale")
-        if self.backend == "pytorch" or self.backend == "tensorrt":
-
+        if self.uses_torch:
             self.upscaleOption = self.upscalePytorchObject(self.upscaleModel)
             self.modelScale = self.upscaleOption.getScale()
-
-
-        if self.backend == "ncnn":
+        elif self.backend == "ncnn":
             from .ncnn.UpscaleNCNN import getNCNNScale
 
             self.modelScale = getNCNNScale(modelPath=self.upscaleModel)
+            self.upscaleOption = self.upscaleNCNNObject(self.upscaleModel, self.modelScale)
+        else:
+            from .onnx.UpscaleONNX import UpscaleONNX, getONNXScale
 
-            self.upscaleOption = self.upscaleNCNNObject(scale=self.modelScale, modelPath=self.upscaleModel)
-
-        if self.backend == "directml":  # i dont want to work with this shit
-            from .onnx.UpscaleONNX import UpscaleONNX
-            self.modelScale = UpscaleONNX.getModelScale(self.upscaleModel)
-
+            self.modelScale = getONNXScale(self.upscaleModel)
             self.upscaleOption = UpscaleONNX(
                 modelPath=self.upscaleModel,
-                precision=self.precision,
                 width=self.width,
                 height=self.height,
-                scale=self.modelScale
+                scale=self.modelScale,
             )
-        self.upscaleTimes = self.modelScale if not self.override_upscale_scale else self.override_upscale_scale
-
-
 
     def setupInterpolate(self):
-        log("Setting up Interpolation")
         self.sceneDetect = SceneDetect(
             sceneChangeMethod=self.sceneDetectMethod,
-            sceneChangeSensitivity=self.sceneDetectSensitivty,
-            width=self.width,
-            height=self.height,
+            sceneChangeSensitivity=self.sceneDetectSensitivity,
             model_path=self.sceneDetectModelPath,
             model_backend=self.backend,
             model_dtype=self.precision,
             model_device=self.device,
-            model_gpu_id=self.pytorch_gpu_id if self.backend in ["pytorch","tensorrt"] else self.ncnn_gpu_id,
         )
-        if self.sceneDetectMethod != "none":
-            log("Scene Detection Enabled")
+        log("Scene Detection " + ("Disabled" if self.sceneDetectMethod == "none" else "Enabled"))
 
+        if self.uses_torch:
+            from .pytorch.InterpolateTorch import interpolation_class
+
+            self.interpolateOption = interpolation_class(self.interpolateModel)(
+                modelPath=self.interpolateModel,
+                ceilInterpolateFactor=self.ceilInterpolateFactor,
+                width=self.width,
+                height=self.height,
+                device=self.device,
+                dtype=self.precision,
+                backend=self.backend,
+                gpu_id=self.pytorch_gpu_id,
+                UHDMode=self.UHD_mode,
+                trt_optimization_level=self.trt_optimization_level,
+                ensemble=self.ensemble,
+                dynamicScaledOpticalFlow=self.dynamic_scaled_optical_flow,
+                max_timestep=self.maxTimestep,
+                hdr_mode=self.hdr_mode,
+                trt_static_shape=not self.trt_dynamic_shapes,
+            )
         else:
-            log("Scene Detection Disabled")
-
-        if self.backend == "ncnn":
             from .ncnn.InterpolateNCNN import InterpolateRIFENCNN
 
             self.interpolateOption = InterpolateRIFENCNN(
@@ -459,30 +375,4 @@ class Render:
                 max_timestep=self.maxTimestep,
                 interpolateFactor=self.ceilInterpolateFactor,
                 hdr_mode=self.hdr_mode,
-            )
-
-        if self.backend == "pytorch" or self.backend == "tensorrt":
-            from .pytorch.InterpolateTorch import InterpolateFactory
-
-            self.interpolateOption = InterpolateFactory.build_interpolation_method(
-                self.interpolateModel,
-                self.backend,
-                self.drba,
-            )(
-                modelPath=self.interpolateModel,
-                ceilInterpolateFactor=self.ceilInterpolateFactor,
-                width=self.width,
-                height=self.height,
-                device=self.device,
-                dtype=self.precision,
-                backend=self.backend,
-                gpu_id=self.pytorch_gpu_id,
-                UHDMode=self.UHD_mode,
-                drba=self.drba,
-                trt_optimization_level=self.trt_optimization_level,
-                ensemble=self.ensemble,
-                dynamicScaledOpticalFlow=self.dynamic_scaled_optical_flow,
-                max_timestep=self.maxTimestep,
-                hdr_mode=self.hdr_mode,
-                trt_static_shape= not self.trt_dynamic_shapes,  # if dynamic shapes are enabled, we have to set the static shape to false (default is true in the model
             )

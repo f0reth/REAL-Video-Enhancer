@@ -1,21 +1,15 @@
 import torch
 import torch.nn.functional as F
 from .TorchUtils import TorchUtils
-# from backend.src.pytorch.InterpolateArchs.GIMM import GIMM
 from .BaseInterpolate import BaseInterpolate
 import math
-import logging
 import sys
 from ..utils.Util import (
     warnAndLog,
     log,
 )
 from ..utils.Frame import Frame
-from time import sleep
 
-torch.set_float32_matmul_precision("medium")
-torch.set_grad_enabled(False)
-logging.basicConfig(level=logging.INFO)
 
 class InterpolateGIMMTorch(BaseInterpolate):
     @torch.inference_mode()
@@ -25,7 +19,7 @@ class InterpolateGIMMTorch(BaseInterpolate):
         ceilInterpolateFactor: int = 2,
         width: int = 1920,
         height: int = 1080,
-        device: str = "default",
+        device: str = "auto",
         dtype: str = "auto",
         backend: str = "pytorch",
         UHDMode: bool = False,
@@ -66,10 +60,9 @@ class InterpolateGIMMTorch(BaseInterpolate):
 
         self.backend = backend
         self.ceilInterpolateFactor = ceilInterpolateFactor
-        self.hdr_mode = hdr_mode # used in base interpolate class (ik inheritance is bad leave me alone)
+        self.hdr_mode = hdr_mode
         self.frame0 = None
-        
-        self.doEncodingOnFrame = False
+
         self._load()
 
     @torch.inference_mode()
@@ -77,7 +70,7 @@ class InterpolateGIMMTorch(BaseInterpolate):
         self.stream = self.torchUtils.init_stream()
         self.prepareStream = self.torchUtils.init_stream()
         self.copyStream = self.torchUtils.init_stream()
-        with self.torchUtils.run_stream(self.prepareStream):  # type: ignore
+        with self.torchUtils.run_stream(self.prepareStream):
             from .InterpolateArchs.GIMM.gimmvfi_r import GIMMVFI_R
 
             self.flownet = GIMMVFI_R(
@@ -89,7 +82,7 @@ class InterpolateGIMMTorch(BaseInterpolate):
             self.flownet.load_state_dict(state_dict)
             self.flownet.eval().to(device=self.device, dtype=self.dtype)
 
-            
+
 
             dummyInput = torch.zeros(
                 [1, 3, self.ph, self.pw], dtype=self.dtype, device=self.device
@@ -137,22 +130,22 @@ class InterpolateGIMMTorch(BaseInterpolate):
                 warnAndLog(
                     "TensorRT is not implemented for GIMM yet, falling back to PyTorch"
                 )
-        self.torchUtils.sync_stream(self.prepareStream)  # type: ignore
+        self.torchUtils.sync_stream(self.prepareStream)
 
     @torch.inference_mode()
     def __call__(
         self,
         img1: Frame,
         transition=False,
-    ):  # type: ignore
-        with self.torchUtils.run_stream(self.stream):  # type: ignore
-            with self.torchUtils.run_stream(self.prepareStream):  # type: ignore
+    ):
+        with self.torchUtils.run_stream(self.stream):
+            with self.torchUtils.run_stream(self.prepareStream):
                 if self.frame0 is None:
                     self.frame0 = F.pad(img1.get_frame_tensor(), self.padding)
                     return
                 frame1 = F.pad(img1.get_frame_tensor(), self.padding)
             self.torchUtils.sync_stream(self.prepareStream)
-            
+
             for n in range(self.ceilInterpolateFactor - 1):
                 if not transition:
                     timestep = (n + 1) * 1.0 / (self.ceilInterpolateFactor)
@@ -162,8 +155,6 @@ class InterpolateGIMMTorch(BaseInterpolate):
                         (self.frame0.unsqueeze(2), frame1.unsqueeze(2)), dim=2
                     ).to(self.device, non_blocking=True, dtype=self.dtype)
 
-                    while self.flownet is None:
-                        sleep(1)
                     with torch.autocast(enabled=True, device_type=self.device.type):
                         output = self.flownet(
                             xs, coord, timestep_tens, ds_factor=self.scale
@@ -172,7 +163,7 @@ class InterpolateGIMMTorch(BaseInterpolate):
                     if torch.isnan(output).any():
                         # if there are nans in output, reload with float32 precision and process.... dumb fix but whatever
                         raise ValueError("Nans in output")
-                    
+
                     yield img1.get_dummy_frame().set_frame_tensor(output[:, :, : self.height, : self.width].to(self.dtype))
 
                 else:

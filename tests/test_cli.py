@@ -70,7 +70,7 @@ class CLITests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
 
     def test_model_resolved_and_passed_as_restoration(self):
-        with patch("backend.models.resolve_model", return_value="C:/models/drunet.pth") as resolve, \
+        with patch("backend.cli.resolve_model", return_value="C:/models/drunet.pth") as resolve, \
              patch("shutil.which", return_value="ffmpeg"), \
              patch.object(HandleApplication, "renderVideo") as render:
             app = HandleApplication(["-i", str(self.source), "-o", str(self.root / "out.mkv"), "--denoise-model", "drunet"])
@@ -79,7 +79,7 @@ class CLITests(unittest.TestCase):
         render.assert_called_once()
 
     def test_invalid_scene_detection_fails_before_model_loading(self):
-        with patch("backend.models.resolve_model") as resolve, contextlib.redirect_stderr(io.StringIO()) as errors:
+        with patch("backend.cli.resolve_model") as resolve, contextlib.redirect_stderr(io.StringIO()) as errors:
             with self.assertRaises(SystemExit) as result:
                 HandleApplication(["--no-config", "-i", str(self.source),
                                    "-o", str(self.root / "out.mp4"),
@@ -88,6 +88,24 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result.exception.code, 2)
         self.assertIn("model-based detection requires", errors.getvalue())
         resolve.assert_not_called()
+
+    def test_hdr_is_rejected_for_sdr_only_backends(self):
+        model = self.root / "model.onnx"
+        model.write_bytes(b"model")
+        for backend, name, args in (("ncnn", "NCNN", []), ("directml", "DirectML", ["--upscale-model", str(model)])):
+            with self.subTest(backend=backend), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as result:
+                    HandleApplication(["--no-config", "-i", str(self.source), "-o", str(self.root / "out.mkv"),
+                                       "--backend", backend, "--hdr-mode", *args])
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn(f"{name} does not support HDR", errors.getvalue())
+
+    def test_directml_allows_hdr_without_a_model(self):
+        with patch("backend.cli.shutil.which", return_value="ffmpeg"), \
+                patch.object(HandleApplication, "renderVideo") as render:
+            HandleApplication(["--no-config", "-i", str(self.source), "-o", str(self.root / "out.mkv"),
+                               "--backend", "directml", "--hdr-mode"])
+        render.assert_called_once()
 
     def test_recursive_plan_preserves_hierarchy_and_avoids_collisions(self):
         source = self.root / "input"

@@ -1,109 +1,97 @@
 import torch
+
 from ..utils.Util import log
+from .spandrel import ImageModelDescriptor, ModelLoader, UnsupportedModelError
 from .TorchUtils import TorchUtils
-from .VSRArchs.AnimeSR.vsr_inference_helper import AnimeSRInferenceHelper
 from .VSRArchs.AnimeSR.animesr_arch import AnimeSR
-from .VSRArchs.TSPAN.vsr_inference_helper import TemporalSPANInferenceHelper
+from .VSRArchs.AnimeSR.vsr_inference_helper import AnimeSRInferenceHelper
 from .VSRArchs.TSPAN.tspan import TemporalSPAN
+from .VSRArchs.TSPAN.vsr_inference_helper import TemporalSPANInferenceHelper
+
+
 class UpscaleModelWrapper:
-    def __init__(self, model_path: torch.nn.Module, device: torch.device, precision: torch.dtype):
+    """Load a spandrel, AnimeSR or TemporalSPAN model behind one inference call."""
+
+    def __init__(self, model_path: str, device: torch.device, precision: torch.dtype):
         self.__model_path = model_path
         self.__device = device
-        self.__precision = precision
-        self.__dummy_input_pre_channels = None
-        self.__channels = 3
-        self.__inference_mode = None
-        self.load_model()
-        self.set_precision(self.__precision)
+        self.__helper_class = None  # wraps video models that need several frames
+        self.__load_model()
+        self.__set_precision(precision)
         self.__test_model_precision()
 
-    def set_precision(self, precision: torch.dtype):
+    def __set_precision(self, precision: torch.dtype):
         self.__precision = precision
         self.__model.to(self.__device, dtype=precision)
+        # Also drops frames that a video model's helper cached at another precision.
+        self.set_engine(self.__model)
 
     def get_model(self):
         return self.__model
-    
+
+    def get_precision(self) -> torch.dtype:
+        """The precision in use: float32 if the model does not support the requested one."""
+        return self.__precision
+
     def get_scale(self):
         return self.__scale
 
-    def load_state_dict(self, state_dict):
-        self.__model.load_state_dict(state_dict)
+    def set_engine(self, engine):
+        """Run inference with the given module: the loaded model or its TensorRT engine."""
+        self.inference_helper = (
+            self.__helper_class(model=engine, scale=self.__scale) if self.__helper_class else engine
+        )
 
-    def __test_inference(self, test_input:torch.Tensor):
-        # inference and get re-load state dict due to issue with span.
-        with torch.inference_mode():
-            model = self.inference_helper
-            model(test_input)
-            output = model(test_input)
-            self.__model.load_state_dict(model.state_dict()) # reload state dict to fix span
-            TorchUtils.clear_cache()
-            del model
+    @torch.inference_mode()
+    def __test_inference(self):
+        test_input = torch.randn(1, 3, 64, 64).to(self.__device, dtype=self.__precision)
+        # Restore the weights afterwards: SPAN modifies its state dict during inference.
+        self.inference_helper(test_input)
+        self.inference_helper(test_input)
+        self.__model.load_state_dict(self.inference_helper.state_dict())
+        TorchUtils.clear_cache()
 
     def __test_model_precision(self):
-        test_input = torch.randn(1, 3, 64, 64).to(self.__device, dtype=self.__precision)
-        with torch.inference_mode():
-            try:
-                self.__test_inference(test_input)
-            except Exception as e:
-                log(f"Model precision {self.__precision} not supported, falling back to float32: {e}")
-                self.set_precision(torch.float32)
-                self.__test_inference(test_input)
-    
-    def get_dummy_input(self, width: int, height: int) -> torch.Tensor:
-        assert self.__dummy_input_pre_channels is not None, "Dummy input pre channels not set."
-        dummy_input = self.__dummy_input_pre_channels.copy()
-        dummy_input.append(self.__channels)
-        dummy_input.append(height)
-        dummy_input.append(width)
-        return torch.zeros(dummy_input, dtype=self.__precision, device=self.__device)
-    
-    @torch.inference_mode()
-    def load_model(self, model=None) -> torch.nn.Module:
-        if not model:
-            from .spandrel import ModelLoader, ImageModelDescriptor, UnsupportedModelError
-            try:
-                model = ModelLoader().load_from_file(self.__model_path)
-                assert isinstance(model, ImageModelDescriptor)
-                self.__scale = model.scale
-                model = model.model
-                self.__model = model
-                self.inference_helper = self.__model
-                self.__dummy_input_pre_channels = [1]
-                self.__inference_mode = 'spandrel'
+        try:
+            self.__test_inference()
+        except Exception as e:
+            log(f"Model precision {self.__precision} not supported, falling back to float32: {e}")
+            self.__set_precision(torch.float32)
+            self.__test_inference()
 
-            except (UnsupportedModelError) as e:
-                try:
-                    model = AnimeSR()
-                    # dummy attributes
-                    self.__scale = 4
-                    state_dict = torch.load(self.__model_path, map_location=self.__device)
-                    model.load_state_dict(state_dict=state_dict)
-                    self.__model = model.to(self.__device, dtype=self.__precision)
-                    self.inference_helper = AnimeSRInferenceHelper(model=self.__model, scale=self.__scale)
-                    self.__dummy_input_pre_channels = [3]
-                    self.__inference_mode = 'animesr'
-                except Exception as e:
-                    try:
-                        self.__scale = 2
-                        self.__dummy_input_pre_channels = [1, 5,]
-                        model = TemporalSPAN(upscale=self.__scale)
-                        state_dict = torch.load(self.__model_path, map_location=self.__device)
-                        model.load_state_dict(state_dict=state_dict['params_ema'], strict=False)
-                        self.__model = model.to(self.__device, dtype=self.__precision)
-                        self.inference_helper = TemporalSPANInferenceHelper(model=self.__model, scale=self.__scale)
-                        self.__inference_mode = 'tspan'
-                    except Exception as e:
-                        log(f"Model at {self.__model_path} is not supported: {e}")
-                        raise e
-        else:
-            if self.__inference_mode == 'spandrel':
-                self.inference_helper = model
-            elif self.__inference_mode == 'animesr':
-                self.inference_helper = AnimeSRInferenceHelper(model=model, scale=self.__scale)
-            elif self.__inference_mode == 'tspan':
-                self.inference_helper = TemporalSPANInferenceHelper(model=model, scale=self.__scale)
-    def __call__(self, *args, **kwargs):
-        assert self.inference_helper is not None, "Inference helper is not initialized."
+    def get_dummy_input(self, width: int, height: int) -> torch.Tensor:
+        return torch.zeros([*self.__leading_dimensions, 3, height, width], dtype=self.__precision, device=self.__device)
+
+    @torch.inference_mode()
+    def __load_model(self):
+        try:
+            descriptor = ModelLoader().load_from_file(self.__model_path)
+            assert isinstance(descriptor, ImageModelDescriptor)
+            self.__model = descriptor.model
+            self.__scale = descriptor.scale
+            self.__leading_dimensions = [1]
+            return
+        except UnsupportedModelError:
+            state_dict = torch.load(self.__model_path, map_location=self.__device)
+        try:
+            self.__model = AnimeSR()
+            self.__model.load_state_dict(state_dict)
+            self.__scale = 4
+            self.__leading_dimensions = [3]
+            self.__helper_class = AnimeSRInferenceHelper
+            return
+        except Exception:
+            pass
+        try:
+            self.__scale = 2
+            self.__model = TemporalSPAN(upscale=self.__scale)
+            self.__model.load_state_dict(state_dict["params_ema"], strict=False)
+            self.__leading_dimensions = [1, 5]
+            self.__helper_class = TemporalSPANInferenceHelper
+        except Exception as e:
+            log(f"Model at {self.__model_path} is not supported: {e}")
+            raise
+
+    def __call__(self, frame: torch.Tensor) -> torch.Tensor:
         # The caller copies into an owning Frame (or the tiled output buffer).
-        return self.inference_helper(*args, **kwargs)
+        return self.inference_helper(frame)

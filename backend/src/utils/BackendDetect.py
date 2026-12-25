@@ -19,11 +19,11 @@ class BackendDetect:
                     import tensorrt
                     import torch_tensorrt
                 self.__tensorrt = tensorrt
-            except ImportError as e:
+            except ImportError:
                 pass
             except Exception as e:
                 log_error("FATAL: " + str(e))
-        except ImportError as e:
+        except ImportError:
             pass
         except Exception as e:
             log_error("FATAL: " + str(e))
@@ -38,7 +38,7 @@ class BackendDetect:
                     "Warning: Cannot import upscale_ncnn, falling back to default ncnn processing. (Please install vcredlist on your computer to fix this!)"
                 )
             self.__ncnn = ncnn
-        except ImportError as e:
+        except ImportError:
             pass
         except Exception as e:
             log_error("FATAL: " + str(e))
@@ -60,11 +60,11 @@ class BackendDetect:
 
     def get_half_precision(self):
         """
-        Function that checks if the torch backend supports bfloat16
+        Function that checks if the torch backend supports float16
         """
 
         try:
-            x = self.__torch.tensor([1.0], dtype=self.__torch.float16).to(device="cuda" if self.pytorch_device == "rocm" else self.pytorch_device)
+            self.__torch.tensor([1.0], dtype=self.__torch.float16).to(device="cuda" if self.pytorch_device == "rocm" else self.pytorch_device)
             return True
         except Exception as e:
             log_error(str(e))
@@ -78,8 +78,8 @@ class BackendDetect:
         devices = []
         
         if self.__torch:
-            if self.pytorch_device == "CPU": return self.pytorch_device
-            if self.pytorch_device.lower() == "mps": return [{"index": 0, "name": "Apple MPS"}]
+            if self.pytorch_device == "CPU": return ["CPU"]
+            if self.pytorch_device.lower() == "mps": return ["Apple MPS"]
             torch_cmd_dict = {
             "cuda": self.__torch.cuda,
             "xpu": self.__torch.xpu,
@@ -126,6 +126,3 @@ class BackendDetect:
                 return devices
             except Exception:
                 return ["CPU"]
-            except Exception as e:
-                log_error(str(e))
-                return "Unable to get NCNN GPU"

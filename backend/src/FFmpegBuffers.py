@@ -1,50 +1,47 @@
+"""FFmpeg decode/encode processes and the frame queues that feed them."""
 import queue
-from threading import Event
-import sys
-from abc import ABC, abstractmethod
-import os
 import subprocess
-import queue
 import time
+from pathlib import Path
+from threading import Event
+
 import cv2
 import numpy as np
 
-from .utils.Util import (
-    log,
-    subprocess_popen_without_terminal,
-)
-from .utils.Encoders import  EncoderSettings
+from .utils.Encoders import AUDIO_ENCODERS, SUBTITLE_ENCODERS, VIDEO_ENCODERS
 from .utils.Frame import Frame
+from .utils.Util import log, subprocess_popen_without_terminal
 
-class Buffer(ABC):
-    @abstractmethod
-    def command(self) -> list[str]:
-        pass
+HDR_PIXEL_FORMATS = {
+    "yuv420p": "yuv420p10le",
+    "yuv422p": "yuv422p10le",
+    "yuv444p": "yuv444p10le",
+}
 
 
-class FFmpegRead(Buffer):
+def raw_pixel_format(hdr_mode: bool) -> str:
+    return "rgb48le" if hdr_mode else "rgb24"
+
+
+class FFmpegRead:
     def __init__(
-            self,
-            inputFile,
-            width,
-            height,
-            start_time,
-            end_time,
-            fps,
-            borderX,
-            borderY,
-            hdr_mode,
-            backend: str = "pytorch",
-            device: str = "cuda",
-            gpu_id: int = 0,
-            dtype: str = "float16",
-            color_space=None,
-            color_primaries=None,
-            color_transfer=None,
-            input_pixel_format: str | None = None,
-            ffmpeg_path: str = "./bin/ffmpeg",
-        ):
-
+        self,
+        inputFile,
+        width,
+        height,
+        start_time,
+        end_time,
+        fps,
+        borderX,
+        borderY,
+        hdr_mode,
+        backend: str = "pytorch",
+        device: str = "cuda",
+        gpu_id: int = 0,
+        dtype: str = "float16",
+        input_pixel_format: str | None = None,
+        ffmpeg_path: str = "ffmpeg",
+    ):
         self.inputFile = inputFile
         self.width = width
         self.height = height
@@ -58,84 +55,57 @@ class FFmpegRead(Buffer):
         self.device = device
         self.gpu_id = gpu_id
         self.dtype = dtype
-        self.color_space = color_space
-        self.color_primaries = color_primaries
-        self.color_transfer = color_transfer
-        self.input_pixel_format = input_pixel_format
-        self.yuv420pMOD = self.input_pixel_format == "yuv420p" and not self.hdr_mode
         self.ffmpeg_path = ffmpeg_path
-        #self.yuv420pMOD = False
-        if self.hdr_mode:
-            self.inputFrameChunkSize = width * height * 6
+        # SDR yuv420p is piped as is (half the size of RGB) and converted here.
+        self.pipe_yuv420p = input_pixel_format == "yuv420p" and not hdr_mode
+        if self.pipe_yuv420p:
+            self.inputFrameChunkSize = width * height * 3 // 2
         else:
-            if self.yuv420pMOD:
-                self.inputFrameChunkSize = width * height * 3 // 2
-            else:
-                self.inputFrameChunkSize = width * height * 3
+            self.inputFrameChunkSize = width * height * (6 if hdr_mode else 3)
         command = self.command()
         log("FFMPEG READ COMMAND: " + str(command))
         self.readProcess = subprocess_popen_without_terminal(
-            self.command(),
+            command,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
         self.readQueue = queue.Queue(maxsize=25)
         self.stopped = Event()
 
-    def command(self):
-
-        command = [
-            f"{self.ffmpeg_path}",
+    def command(self) -> list[str]:
+        return [
+            self.ffmpeg_path,
             "-ss", str(self.start_time),
-            "-i",
-            f"{self.inputFile}",
+            "-i", self.inputFile,
             "-t", str(self.end_time - self.start_time),
-        ]
-
-        filter_string = f"crop={self.width}:{self.height}:{self.borderX}:{self.borderY},scale=w=iw*sar:h=ih" #+ ":in_range=limited:out_range=full,format=yuv420p" if self.yuv420pMOD == "yuv420p" else "" # fix dar != sar
-        #if not self.hdr_mode:
-        #    if self.input_pixel_format == "yuv420p":
-        #        filter_string += ":in_range=tv:out_range=pc" # color shifts a smidgen but helps with artifacts when converting yuv to raw
-        command += [
-            "-vf",
-            filter_string,
-            "-f",
-            "image2pipe",
-            "-pix_fmt",
-            "rgb48le" if self.hdr_mode else (self.input_pixel_format if self.yuv420pMOD else "rgb24"),
-            #"rgb48le" if self.hdr_mode else "rgb24",
-            "-vcodec",
-            "rawvideo",
-            "-s",
-            f"{self.width}x{self.height}",
+            "-vf", f"crop={self.width}:{self.height}:{self.borderX}:{self.borderY},scale=w=iw*sar:h=ih",
+            "-f", "image2pipe",
+            "-pix_fmt", "yuv420p" if self.pipe_yuv420p else raw_pixel_format(self.hdr_mode),
+            "-vcodec", "rawvideo",
+            "-s", f"{self.width}x{self.height}",
             # Match the writer's rate; otherwise FFmpeg duplicates frames up to the nominal rate.
-            "-r",
-            str(self.fps),
-            "-"
-
+            "-r", str(self.fps),
+            "-",
         ]
 
-        log("FFMPEG READ COMMAND: " + str(command))
-        return command
-
-    def read_frame(self):
+    def read_frame(self) -> bytes | None:
         chunk = self.readProcess.stdout.read(self.inputFrameChunkSize)
         if len(chunk) < self.inputFrameChunkSize:
             return None
-
-        if self.yuv420pMOD:
-            # Convert raw YUV420p data to RGB
-            # The data is Y plane, then U plane, then V plane, concatenated.
-            # cv2.COLOR_YUV420P2RGB expects a single channel image of shape (height * 3 // 2, width)
-            np_frame = np.frombuffer(chunk, dtype=np.uint8)
-            # Ensure height is an integer for reshape, Python 3 // operator already does this.
-            yuv_image_height = self.height * 3 // 2
-            yuv_image = np_frame.reshape((yuv_image_height, self.width))
-            rgb_image = cv2.cvtColor(yuv_image, cv2.COLOR_YUV2RGB_I420)
-            # cv2.imwrite("temp_rgb_image.png", rgb_image)  # Debugging line, can be removed
-            chunk = rgb_image.tobytes()
-
+        if self.pipe_yuv420p:
+            # The Y, U and V planes are concatenated into one (height * 3 / 2, width) image.
+            yuv_image = np.frombuffer(chunk, dtype=np.uint8).reshape(self.height * 3 // 2, self.width)
+            chunk = cv2.cvtColor(yuv_image, cv2.COLOR_YUV2RGB_I420).tobytes()
         return chunk
+
+    def _put(self, item):
+        """Queue an item, giving up once the reader is stopped."""
+        while not self.stopped.is_set():
+            try:
+                self.readQueue.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                pass
 
     def read_frames_into_queue(self):
         while not self.stopped.is_set():
@@ -143,25 +113,14 @@ class FFmpegRead(Buffer):
             if chunk is None:
                 break
             frame = Frame(self.backend, self.width, self.height, self.device, self.gpu_id, self.hdr_mode, self.dtype)
-            frame.set_frame_bytes(chunk)
-            while not self.stopped.is_set():
-                try:
-                    self.readQueue.put(frame, timeout=0.1)
-                    break
-                except queue.Full:
-                    pass
+            self._put(frame.set_frame_bytes(chunk))
         if self.stopped.is_set():
             return
         if self.readProcess.wait() != 0:
             raise RuntimeError("FFmpeg failed to decode input video")
-        while not self.stopped.is_set():
-            try:
-                self.readQueue.put(None, timeout=0.1)
-                break
-            except queue.Full:
-                pass
+        self._put(None)
 
-    def get(self) -> Frame:
+    def get(self) -> Frame | None:
         while not self.stopped.is_set():
             try:
                 return self.readQueue.get(timeout=0.1)
@@ -174,12 +133,8 @@ class FFmpegRead(Buffer):
         if self.readProcess.poll() is None:
             self.readProcess.terminate()
 
-    def close(self):
-        self.readProcess.stdout.close()
-        self.readProcess.terminate()
 
-
-class FFmpegWrite(Buffer):
+class FFmpegWrite:
     def __init__(
         self,
         inputFile: str,
@@ -198,398 +153,239 @@ class FFmpegWrite(Buffer):
         benchmark: bool,
         slowmo_mode: bool,
         upscaleTimes: int,
-        interpolateFactor:int,
-        ceilInterpolateFactor: int,
-        video_encoder: EncoderSettings,
-        audio_encoder: EncoderSettings,
-        subtitle_encoder: EncoderSettings,
+        interpolateFactor: float,
+        video_encoder: str,
+        audio_encoder: str,
+        subtitle_encoder: str,
         hdr_mode: bool,
         mpv_output: bool,
         merge_subtitles: bool,
-        color_space: str = None,
-        color_primaries: str = None,
-        color_transfer: str = None,
-        ffmpeg_path: str = "./bin/ffmpeg",
+        color_space: str | None = None,
+        color_primaries: str | None = None,
+        color_transfer: str | None = None,
+        ffmpeg_path: str = "ffmpeg",
         ffmpeg_log_file: str = "ffmpeg_log.txt",
     ):
         self.inputFile = inputFile
         self.outputFile = outputFile
-        if self.outputFile:
-            self.outputFileExtension = os.path.split(self.outputFile)[-1].split(".")[-1]
-        self.width = width
-        self.height = height
         self.start_time = start_time
         self.end_time = end_time
         self.outputWidth = width * upscaleTimes
         self.outputHeight = height * upscaleTimes
-        self.fps = fps
+        self.outputFPS = fps if slowmo_mode else fps * interpolateFactor
         self.crf = crf
         self.audio_bitrate = audio_bitrate
-        self.pixelFormat = pixelFormat
+        self.pixelFormat = HDR_PIXEL_FORMATS.get(pixelFormat, pixelFormat) if hdr_mode else pixelFormat
         self.overwrite = overwrite
         self.encoder_args = encoder_args or []
         self.output_args = output_args or []
         self.benchmark = benchmark
         self.slowmo_mode = slowmo_mode
-        self.upscaleTimes = upscaleTimes
-        self.interpolateFactor = interpolateFactor
-        self.ceilInterpolateFactor = ceilInterpolateFactor
         self.video_encoder = video_encoder
         self.audio_encoder = audio_encoder
         self.subtitle_encoder = subtitle_encoder
-        self.mpv_output = mpv_output
         self.hdr_mode = hdr_mode
+        self.mpv_output = mpv_output
         self.merge_subtitles = merge_subtitles
-        self.writeQueue = queue.Queue(maxsize=25)
-        self.previewFrame = None
-        self.framesRendered: int = 1
-        self.writeProcess = None
         self.color_space = color_space
         self.color_primaries = color_primaries
         self.color_transfer = color_transfer
         self.ffmpeg_path = ffmpeg_path
         self.ffmpeg_log_file = ffmpeg_log_file
-        self.outputFPS = (
-            (self.fps * self.interpolateFactor)
-            if not self.slowmo_mode
-            else self.fps
-        )
-        self.ffmpeg_log = open(self.ffmpeg_log_file, "w", encoding='utf-8')
+        self.writeQueue = queue.Queue(maxsize=25)
+        self.writeProcess = None
+        self.ffmpeg_log = open(self.ffmpeg_log_file, "w", encoding="utf-8")
+        command = self.command()
+        log("\nFFMPEG WRITE COMMAND: " + str(command) + "\n")
         try:
-            command = self.command()
-            log("\nFFMPEG WRITE COMMAND: " + str(command) + "\n")
             self.writeProcess = subprocess_popen_without_terminal(
                 command,
                 stdin=subprocess.PIPE,
                 stderr=self.ffmpeg_log,
                 stdout=subprocess.PIPE if self.mpv_output else self.ffmpeg_log,
                 text=True,
-                universal_newlines=True,
             )
-        except Exception as e:
+        except OSError as exc:
+            log(str(exc))
             self.onErroredExit()
 
-
-    def command(self):
+    def command(self) -> list[str]:
         if self.mpv_output:
-            command = [
-                f"{self.ffmpeg_path}",
-                "-loglevel",
-                "error",
-                "-framerate",
-                f"{self.outputFPS}",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb48le" if self.hdr_mode else "rgb24",
-                "-vcodec",
-                "rawvideo",
-                "-s",
-                f"{self.outputWidth}x{self.outputHeight}",
-                "-i",
-                "-",
-                "-r",
-                f"{self.outputFPS}",
-                "-f",
-                "matroska",
-                "-b:v",
-                "15000k",
-                "-crf",
-                "0",
-                "-af",
-                f"atrim=start={self.start_time},asetpts=PTS-STARTPTS",
+            return self._mpv_command()
+        if self.benchmark:
+            return self._benchmark_command()
+        return self._file_command()
 
-            ]
+    def _raw_input_args(self) -> list[str]:
+        """Describe the rendered frames piped through stdin."""
+        return [
+            "-framerate", str(self.outputFPS),
+            "-f", "rawvideo",
+            "-pix_fmt", raw_pixel_format(self.hdr_mode),
+            "-vcodec", "rawvideo",
+            "-s", f"{self.outputWidth}x{self.outputHeight}",
+            "-i", "-",
+            "-r", str(self.outputFPS),
+        ]
 
+    def _hdr_input_args(self) -> list[str]:
+        """Tag the raw frames with the source's primaries and transfer; FFmpeg ignores them as output options."""
+        args = []
+        if self.hdr_mode and self.color_primaries:
+            args += ["-color_primaries", self.color_primaries]
+        if self.hdr_mode and self.color_transfer:
+            args += ["-color_trc", self.color_transfer]
+        return args
 
-            if self.hdr_mode:
+    def _hdr_output_args(self) -> list[str]:
+        """Convert RGB back to YUV with the source's matrix, and tag it."""
+        return ["-colorspace", self.color_space] if self.hdr_mode and self.color_space else []
 
-                # override pixel format
-                pxfmtdict = {
-                    "yuv420p": "yuv420p10le",
-                    "yuv422": "yuv422p10le",
-                    "yuv444": "yuv444p10le",
-                }
+    def _mpv_command(self) -> list[str]:
+        command = [
+            self.ffmpeg_path, "-loglevel", "error",
+            *self._hdr_input_args(),
+            *self._raw_input_args(),
+            *self._hdr_output_args(),
+            "-f", "matroska",
+            "-b:v", "15000k",
+            "-crf", "0",
+            "-af", f"atrim=start={self.start_time},asetpts=PTS-STARTPTS",
+        ]
+        if self.hdr_mode:
+            command += ["-pix_fmt", self.pixelFormat]
+        return [*command, "-"]
 
-                if self.pixelFormat in pxfmtdict:
-                    self.pixelFormat = pxfmtdict[self.pixelFormat]
+    def _benchmark_command(self) -> list[str]:
+        return [
+            self.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-stats",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-video_size", f"{self.outputWidth}x{self.outputHeight}",
+            "-pix_fmt", raw_pixel_format(self.hdr_mode),
+            "-r", str(self.outputFPS),
+            "-i", "-",
+            "-benchmark",
+            "-f", "null", "-",
+        ]
 
-                command += [
-                    "-pix_fmt",
-                    self.pixelFormat,
-                ]
-
-            command += [
-                "-",
-            ]
-            return command
-
-
-        if not self.benchmark:
-            # maybe i can split this so i can just use ffmpeg normally like with vspipe
-            command = [
-                f"{self.ffmpeg_path}",
-                "-loglevel",
-                "error",
-            ]
-
-            if not self.encoder_args:
-                pre_in_set = self.video_encoder.getPreInputSettings()
-                if pre_in_set is not None:
-                    command += pre_in_set.split()
-
-            command += [
-                "-framerate",
-                f"{self.outputFPS}",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb48le" if self.hdr_mode else "rgb24",
-                "-vcodec",
-                "rawvideo",
-                "-s",
-                f"{self.outputWidth}x{self.outputHeight}",
-                "-i",
-                "-",
-                "-r",
-                f"{self.outputFPS}",
-            ]
-
-            if not self.slowmo_mode:
-                command += [
-                    # Input 1: original file for audio/subtitles.
-                    # Put timestamp hygiene flags *before* the input they apply to.
-                    "-fflags",
-                    "+genpts",
-                    "-ss", str(self.start_time),
-                    "-t", str(self.end_time - self.start_time),
-                    "-i",
-                    f"{self.inputFile}",
-                    "-map",
-                    "0:v",  # Map video stream from input 0
-                    "-map",
-                    "1:a?",
-                ]
-                if self.merge_subtitles:
-                    command += ["-map", "1:s?"]
-
-                # Output timestamp/interleave hygiene.
-                command += [
-                    "-avoid_negative_ts",
-                    "make_zero",
-                    "-muxpreload",
-                    "0",
-                    "-muxdelay",
-                    "0",
-                ]
-
-
-
-            if self.encoder_args:
-                command.extend(self.encoder_args)
-            else:
-                if not self.audio_encoder.getPresetTag() == "copy_audio":
-                    command += [
-                        "-b:a",
-                        self.audio_bitrate,
-                    ]
-                command += self.video_encoder.getPostInputSettings().split()
-                command += [self.video_encoder.getQualityControlMode(), str(self.crf)]
-                command += self.audio_encoder.getPostInputSettings().split()
-                command += self.subtitle_encoder.getPostInputSettings().split()
-
-                if self.hdr_mode:
-
-
-
-                    # override pixel format
-                    pxfmtdict = {
-                        "yuv420p": "yuv420p10le",
-                        "yuv422": "yuv422p10le",
-                        "yuv444": "yuv444p10le",
-                    }
-
-                    if self.pixelFormat in pxfmtdict:
-                        self.pixelFormat = pxfmtdict[self.pixelFormat]
-
-                    if self.video_encoder.getPresetTag() == "libx265" or self.video_encoder.getPresetTag() == "x265_nvenc":
-                        command += [
-                            "-x265-params",
-                                "hdr-opt=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
-                        ]
-                    elif self.video_encoder.getPresetTag() == "prores":
-                        command += [
-                            "-profile:v",
-                            "4",
-                            "-vendor",
-                            "ap10",
-                            "-color_range",
-                            "full",
-                        ]
-
-                command += [
-                    "-pix_fmt",
-                    self.pixelFormat,
-
-                ]
-
-                # MP4/MOV: improve seekability by moving the moov atom to the front.
-                if self.outputFile and self.outputFileExtension.lower() in ("mp4", "mov", "m4v"):
-                    command += [
-                        "-movflags",
-                        "+faststart",
-                    ]
-            command.extend(self.output_args)
-            command +=[
-                f"{self.outputFile}",
-            ]
-
-            if self.overwrite:
-                command.append("-y")
-
-            if self.slowmo_mode:
-                log("Slowmo mode enabled, will not merge audio or subtitles.")
-
-        else: # Benchmark mode
-
-            command = [
-                f"{self.ffmpeg_path}",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-stats",
-                "-f",
-                "rawvideo",
-                "-vcodec",
-                "rawvideo",
-                "-video_size",
-                f"{self.width * self.upscaleTimes}x{self.upscaleTimes * self.height}",
-                "-pix_fmt",
-                "rgb48le" if self.hdr_mode else "rgb24",
-                "-r",
-                str(self.outputFPS),
-                "-i",
-                "-",
-                "-benchmark",
-                "-f",
-                "null",
-                "-",
-            ]
-
-
+    def _file_command(self) -> list[str]:
+        command = [self.ffmpeg_path, "-loglevel", "error"]
+        if not self.encoder_args:
+            command += [*VIDEO_ENCODERS[self.video_encoder].input_args, *self._hdr_input_args()]
+        command += self._raw_input_args()
+        if self.slowmo_mode:
+            log("Slowmo mode enabled, will not merge audio or subtitles.")
+        else:
+            command += self._source_stream_args()
+        command += self.encoder_args or self._preset_args()
+        command += self.output_args
+        command.append(self.outputFile)
+        if self.overwrite:
+            command.append("-y")
         return command
 
-    def get_num_frames_rendered(self):
-        return self.framesRendered
+    def _source_stream_args(self) -> list[str]:
+        """Take audio and subtitles from the original file."""
+        return [
+            # Input options must precede the input they apply to.
+            "-fflags", "+genpts",
+            "-ss", str(self.start_time),
+            "-t", str(self.end_time - self.start_time),
+            "-i", self.inputFile,
+            "-map", "0:v",
+            "-map", "1:a?",
+            *(["-map", "1:s?"] if self.merge_subtitles else []),
+            # Output timestamp/interleave hygiene.
+            "-avoid_negative_ts", "make_zero",
+            "-muxpreload", "0",
+            "-muxdelay", "0",
+        ]
 
-    def put_frame_in_write_queue(self, frame):
-
-        self.writeQueue.put(frame)
+    def _preset_args(self) -> list[str]:
+        video = VIDEO_ENCODERS[self.video_encoder]
+        args = []
+        if self.audio_encoder != "copy_audio":
+            args += ["-b:a", self.audio_bitrate]
+        args += [
+            *video.output_args,
+            video.quality_flag, str(self.crf),
+            *AUDIO_ENCODERS[self.audio_encoder].output_args,
+            *SUBTITLE_ENCODERS[self.subtitle_encoder].output_args,
+        ]
+        if self.hdr_mode:
+            args += self._hdr_output_args()
+            if self.video_encoder == "libx265" and self.color_transfer == "smpte2084":
+                args += ["-x265-params", "hdr-opt=1"]
+            elif self.video_encoder == "prores":
+                args += ["-profile:v", "4", "-vendor", "ap10"]
+        args += ["-pix_fmt", self.pixelFormat]
+        # MP4/MOV: improve seekability by moving the moov atom to the front.
+        if Path(self.outputFile).suffix.lower() in (".mp4", ".mov", ".m4v"):
+            args += ["-movflags", "+faststart"]
+        return args
 
     def write_out_frames(self):
         log("Rendering")
-        self.startTime = time.time()
-
-        exit_code: int = 0
+        start_time = time.time()
         try:
-            while True:
-                frame = self.writeQueue.get()
-                if frame is None:
-                    break
-
+            while (frame := self.writeQueue.get()) is not None:
                 self.writeProcess.stdin.buffer.write(frame)
-
             self.writeProcess.stdin.close()
-            self.writeProcess.wait()
-            exit_code = self.writeProcess.returncode
-
-            renderTime = time.time() - self.startTime
-            log(f"\nTime to complete render: {round(renderTime, 2)}")
-
+            exit_code = self.writeProcess.wait()
+            log(f"\nTime to complete render: {round(time.time() - start_time, 2)}")
         except Exception as e:
             log(str(e))
             self.onErroredExit()
-
         if exit_code != 0:
             self.onErroredExit()
-            return
-
-
 
     def onErroredExit(self):
         log("FFmpeg failed to render the video.")
         try:
-            with open(self.ffmpeg_log_file, "r") as f:
-                log("FULL FFMPEG LOG:")
-                for line in f.readlines():
-                    log(line)
-
-            with open(self.ffmpeg_log_file, "r") as f:
-                for line in f.readlines():
-                    if f"[{self.outputFileExtension}" in line:
-                        log(line)
-
-            if self.video_encoder.getPresetTag() == "x264_vulkan":
-                log("Vulkan encode failed, try restarting the render.")
-                log(
-                    "Make sure you have the latest drivers installed and your GPU supports vulkan encoding."
-                )
-        except Exception as e:
-            print("Failed to read FFmpeg log file.")
-            print(str(e))
-
+            with open(self.ffmpeg_log_file, encoding="utf-8", errors="replace") as f:
+                log("FULL FFMPEG LOG:\n" + f.read())
+        except OSError as e:
+            log(f"Failed to read FFmpeg log file: {e}")
+        if self.video_encoder == "x264_vulkan":
+            log("Vulkan encode failed, try restarting the render.")
+            log("Make sure you have the latest drivers installed and your GPU supports vulkan encoding.")
         raise RuntimeError("FFmpeg failed to encode output video")
 
     def __del__(self):
         self.ffmpeg_log.close()
 
+
 class MPVOutput:
-    def __init__(self, FFMpegWrite: FFmpegWrite, width, height,fps, outputFrameChunkSize):
+    """Play the encoder's output in mpv with the source audio."""
+
+    def __init__(self, writer: FFmpegWrite):
+        self.writer = writer
         self.proc = None
-        self.startTime = time.time()
-        self.FFMPegWrite = FFMpegWrite
-        self.outputFrameChunkSize = outputFrameChunkSize
-        self.width = width
-        self.height = height
-        self.fps = fps
 
-
-    def command(self):
-        command = [
-        "mpv",
-        f"--audio-file={self.FFMPegWrite.inputFile}",
-        "--no-config",
-        "--cache=yes",
-        "--cache-secs=5",                    # Cache 30 seconds of video
-        "--demuxer-max-bytes=500Mib",         # Increase max bytes
-        "--demuxer-readahead-secs=5",        # Read ahead 30 seconds
-        "--demuxer-seekable-cache=yes",       # Enable seekable cache
-        "--stream-buffer-size=500MiB",        # Increase buffer size
-        "--hr-seek-framedrop=no",            # Prevent frame dropping during seeks
-        "-"
+    def command(self) -> list[str]:
+        return [
+            "mpv",
+            f"--audio-file={self.writer.inputFile}",
+            "--no-config",
+            "--cache=yes",
+            "--cache-secs=5",
+            "--demuxer-max-bytes=500Mib",
+            "--demuxer-readahead-secs=5",
+            "--demuxer-seekable-cache=yes",
+            "--stream-buffer-size=500MiB",
+            "--hr-seek-framedrop=no",
+            "-",
         ]
-        return command
 
     def write_out_frames(self):
-        with open('mpv_log.txt', "w") as f:
-            while not self.FFMPegWrite.writeProcess:
-                time.sleep(1)
+        with open("mpv_log.txt", "w") as f:
             self.proc = subprocess_popen_without_terminal(
                 self.command(),
-                stdin=self.FFMPegWrite.writeProcess.stdout,
+                stdin=self.writer.writeProcess.stdout,
                 stderr=f,
                 stdout=f,
             )
-            self.FFMPegWrite.writeProcess.stdout.close()
-            self.proc.wait()
-            self.stop()
-            if self.proc.returncode:
+            self.writer.writeProcess.stdout.close()
+            if self.proc.wait():
                 raise RuntimeError("mpv failed")
-
-    def stop(self):
-        """
-        Stop mpv by closing stdin.
-        """
-        if self.proc:
-            self.proc.terminate()
-            self.proc.wait()

@@ -1,18 +1,13 @@
 import torch
 from .TorchUtils import TorchUtils
-# from backend.src.pytorch.InterpolateArchs.GIMM import GIMM
 from .BaseInterpolate import BaseInterpolate
 import math
-import logging
 from ..utils.Util import (
     warnAndLog,
     log,
 )
 from ..utils.Frame import Frame
 from typing import Generator
-torch.set_float32_matmul_precision("medium")
-torch.set_grad_enabled(False)
-logging.basicConfig(level=logging.INFO)
 
 class InterpolateIFRNetTorch(BaseInterpolate):
     @torch.inference_mode()
@@ -22,7 +17,7 @@ class InterpolateIFRNetTorch(BaseInterpolate):
         ceilInterpolateFactor: int = 2,
         width: int = 1920,
         height: int = 1080,
-        device: str = "default",
+        device: str = "auto",
         dtype: str = "auto",
         backend: str = "pytorch",
         UHDMode: bool = False,
@@ -37,16 +32,15 @@ class InterpolateIFRNetTorch(BaseInterpolate):
         self.interpolateModel = modelPath
         self.width = width
         self.height = height
-        
+
         self.backend = backend
         self.ceilInterpolateFactor = ceilInterpolateFactor
         # set up streams for async processing
         self.scale = 1
         self.ensemble = ensemble
-        self.hdr_mode = hdr_mode # used in base interpolate class (ik inheritance is bad leave me alone)
+        self.hdr_mode = hdr_mode
         self.UHDMode = UHDMode
         self.gpu_id = gpu_id
-        self.CompareNet = None
         self.max_timestep = max_timestep
         if UHDMode:
             self.scale = 0.5
@@ -85,11 +79,11 @@ class InterpolateIFRNetTorch(BaseInterpolate):
     def _load(self):
         self.stream = self.torchUtils.init_stream(self.gpu_id)
         self.prepareStream = self.torchUtils.init_stream(self.gpu_id)
-        with self.torchUtils.run_stream(self.prepareStream):  # type: ignore
-            
+        with self.torchUtils.run_stream(self.prepareStream):
+
             from .InterpolateArchs.IFRNET.IFRNet import IFRNet
 
-            
+
             # caching the timestep tensor in a dict with the timestep as a float for the key
             timesteplist = []
             for n in range(self.ceilInterpolateFactor-1):
@@ -98,11 +92,11 @@ class InterpolateIFRNetTorch(BaseInterpolate):
                 ).view(1, 1, 1, 1).to(non_blocking=True)
                 timesteplist.append(timestep_tens)
             self.timestep = torch.cat(timesteplist, dim=0)
-            
+
             self.flownet = IFRNet(
                 scale_factor=self.scale,
             )
-                
+
             state_dict = torch.load(
                 self.interpolateModel,
                 map_location="cpu",
@@ -115,30 +109,30 @@ class InterpolateIFRNetTorch(BaseInterpolate):
             self.flownet.eval().to(device=self.device, dtype=self.dtype)
             log("IFRNet loaded")
             log("Scale: " + str(self.scale))
-            
+
             if self.backend == "tensorrt":
                 warnAndLog(
                     "TensorRT is not implemented for IFRNet yet, falling back to PyTorch"
                 )
-        self.torchUtils.sync_stream(self.prepareStream)  # type: ignore
+        self.torchUtils.sync_stream(self.prepareStream)
 
     @torch.inference_mode()
     def __call__(
         self,
         img1: Frame,
         transition=False,
-    ) -> Generator[Frame, Frame, Frame]:  # type: ignore
+    ) -> Generator[Frame, Frame, Frame]:
 
-        with self.torchUtils.run_stream(self.stream):  # type: ignore
-            with self.torchUtils.run_stream(self.prepareStream):  # type: ignore
+        with self.torchUtils.run_stream(self.stream):
+            with self.torchUtils.run_stream(self.prepareStream):
                 if self.frame0 is None:
                     self.frame0 = torch.nn.functional.pad(img1.get_frame_tensor(), self.padding)
                     self.frame0 = torch.cat([self.frame0 for _ in range(self.ceilInterpolateFactor-1)], dim=0)
                     return
                 frame1 = torch.nn.functional.pad(img1.get_frame_tensor(), self.padding)
                 frame1 = torch.cat([frame1 for _ in range(self.ceilInterpolateFactor-1)], dim=0)
-            self.torchUtils.sync_stream(self.prepareStream)  # type: ignore
-            
+            self.torchUtils.sync_stream(self.prepareStream)
+
             if transition:
                 for n in range(self.ceilInterpolateFactor - 1):
                     yield img1
@@ -147,7 +141,7 @@ class InterpolateIFRNetTorch(BaseInterpolate):
                 frame1,
                 self.timestep,
             )
-            for frame in frames: 
+            for frame in frames:
                 if not transition:
                     yield img1.get_dummy_frame().set_frame_tensor(frame.unsqueeze(0)[:, :, :self.height, :self.width])
             self.torchUtils.copy_tensor(self.frame0, frame1, self.prepareStream)

@@ -1,5 +1,4 @@
 from rife_ncnn_vulkan_python import wrapped
-from time import sleep
 
 # built-in imports
 import pathlib
@@ -89,17 +88,9 @@ class Rife:
         else:
             raise FileNotFoundError(f"{model_dir} not found")
 
-    def patch_pause(self):
-        """
-        Used in instances where the scene change is active, and the frame needs to be uncached.
-        """
-        self.image0_bytes = self.image1_bytes
-        self.raw_in_image0 = self.raw_in_image1
-
     def process_bytes(
         self, image0_bytes, image1_bytes, timestep: float = 0.5
     ) -> np.ndarray:
-        # print(timestep)
         if timestep == 0.0:
             return image0_bytes
         elif timestep == 1.0:
@@ -144,10 +135,9 @@ class InterpolateRIFENCNN:
         self.height = height
         self.gpuid = gpuid
         self.threads = threads
-        self.paused = False
         self.backend = "ncnn"
         self.frame0 = None
-        self.hdr_mode = hdr_mode 
+        self.hdr_mode = hdr_mode
         self._load()
 
     def _load(self):
@@ -165,13 +155,6 @@ class InterpolateRIFENCNN:
             device = ncnn.get_gpu_device(self.gpuid).info().device_name()
         print("Using GPU:", device)
 
-    def hotUnload(self):
-        self.paused = True
-        self.render.patch_pause()
-
-    def hotReload(self):
-        self.paused = False
-
     def __call__(
         self,
         img1: Frame,
@@ -185,13 +168,11 @@ class InterpolateRIFENCNN:
                 self.frame0, img1.get_frame_bytes(), self.max_timestep
             )  # get the cache to skip to next frame
             self.frame0 = img1
-            
+
             for n in range(self.interpolateFactor - 1):
                 yield img1
             return
         for n in range(self.interpolateFactor - 1):
-            while self.paused:
-                sleep(1)
             timestep = (n + 1) * 1.0 / (self.interpolateFactor)
             frame = self.render.process_bytes(self.frame0, img1.get_frame_bytes(), timestep)
             retFrame = Frame(self.backend, self.width, self.height, img1.device, gpu_id=img1.gpu_id, hdr_mode=self.hdr_mode, dtype=img1.dtype)

@@ -1,55 +1,22 @@
+import sys
+from contextlib import nullcontext
+
+import numpy as np
 import torch
 import torch.nn.functional as F
-import sys
-from ..utils.BackendDetect import (
-    BackendDetect
-)
+
+from ..utils.BackendDetect import BackendDetect
+from ..utils.Util import log
+
 backendDetect = BackendDetect()
-
-from ..utils.Util import (
-    log,
-    CudaChecker
-)
-HAS_PYTORCH_CUDA = CudaChecker().HAS_PYTORCH_CUDA
-import numpy as np
-
-def dummy_function(*args, **kwargs):
-    """
-    A dummy function that does nothing.
-    This is used as a placeholder for device-specific functions that may not be available.
-    """
-    pass
-
-def dummy_context_manager(*args, **kwargs):
-    """
-    A dummy context manager that does nothing.
-    This is used as a placeholder for device-specific context managers that may not be available.
-    """
-    return DummyContextManager()
-
-class DummyContextManager:
-    def __call__ (self, *args, **kwargs):
-        """
-        A dummy callable that returns a DummyContextManager instance.
-        This is used as a placeholder for device-specific context managers that may not be available.
-        """
-        return self
-    def __enter__(self):
-        return self  # could return any resource
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type:
-            print(f"An exception occurred: {exc_type}")
-        return False  # re-raise exceptions if any
 
 
 class TorchUtils:
     # device and precision are in string formats, loaded straight from the command line arguments
-    def __init__(self, width, height, device_type:str, hdr_mode=False, padding=None, gpu_id=0):
+    def __init__(self, width, height, device_type:str, hdr_mode=False):
         self.width = width
         self.height = height
         self.hdr_mode = hdr_mode
-        self.gpu_id = gpu_id
         if device_type == "auto":
             self.device_type = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "xpu" if torch.xpu.is_available() else "cpu"    
         else:
@@ -58,27 +25,9 @@ class TorchUtils:
             test_tensor = torch.tensor([1.0]).cpu().numpy()
             del test_tensor
             self.use_numpy = True
-        except Exception as e:
-            log(f"Failed to create a Numpy tensor, This will heavily reduce performance.")
+        except Exception:
+            log("Failed to create a Numpy tensor, This will heavily reduce performance.")
             self.use_numpy = False
-        self.__run_stream_func = self.__run_stream_function()
-        self.__sync_all_streams_func = self.__sync_all_streams_function()
-
-        # persistent pinned buffer for async GPU uploads
-        self._pinned_buffer = None
-        self._pinned_buffer_numel = 0
-        self._pinned_buffer_dtype = None
-
-    def __sync_all_streams_function(self):
-        if self.device_type == "cuda":
-            return torch.cuda.synchronize
-        if self.device_type == "mps":
-            return torch.mps.synchronize
-        if self.device_type == "cpu":
-            return dummy_function  # CPU does not require explicit synchronization
-        if self.device_type == "xpu":
-            return torch.xpu.synchronize
-        return lambda: log(f"Unknown device type {self.device_type}, skipping stream synchronization.")
 
     def init_stream(self, gpu_id = 0) -> torch.Stream:
         """
@@ -91,41 +40,30 @@ class TorchUtils:
         elif self.device_type == "xpu":
             return torch.xpu.Stream(device=device)
         else:
-            return DummyContextManager()  # For CPU and MPS, we can use a dummy stream
-
-    def __run_stream_function(self) -> callable:
-        """
-        Runs the stream based on the device type.
-        """
-        if self.device_type == "cuda":
-            return torch.cuda.stream
-        elif self.device_type == "xpu":
-            return torch.xpu.stream
-        else:
-            return  dummy_context_manager # For CPU and MPS, we can use a dummy context manager
-
+            return None  # CPU and MPS have no streams
 
     def run_stream(self, stream):
-        return self.__run_stream_func(stream) 
+        """Context manager that queues work on the given stream."""
+        if self.device_type == "cuda":
+            return torch.cuda.stream(stream)
+        if self.device_type == "xpu":
+            return torch.xpu.stream(stream)
+        return nullcontext()
 
     def sync_stream(self, stream: torch.Stream):
-        match self.device_type:
-            case "cuda" | "xpu":
-                stream.synchronize()
-            case "mps":
-                torch.mps.synchronize()
-            case "cpu":
-                pass  # CPU does not require explicit synchronization
-            case _:
-                log(f"Unknown device type {self.device_type}, skipping stream synchronization.")
-                # For other devices, we assume no synchronization is needed.
-        
+        if self.device_type in ("cuda", "xpu"):
+            stream.synchronize()
+        elif self.device_type == "mps":
+            torch.mps.synchronize()
+
     def sync_all_streams(self):
-        """
-        Synchronizes all streams based on the device type.
-        """
-        self.__sync_all_streams_func()
-             
+        if self.device_type == "cuda":
+            torch.cuda.synchronize()
+        elif self.device_type == "xpu":
+            torch.xpu.synchronize()
+        elif self.device_type == "mps":
+            torch.mps.synchronize()
+
     @staticmethod
     def handle_device(device, gpu_id: int = 0) -> torch.device:
         """
@@ -154,13 +92,7 @@ class TorchUtils:
         log(f"Handling precision: {precision}")
         if precision == "auto":
             return torch.float16 if backendDetect.get_half_precision() else torch.float32
-        if precision == "float32":
-            return torch.float32
-        if precision == "float16":
-            return torch.float16
-        if precision == "bfloat16":
-            return torch.bfloat16
-        return torch.float32
+        return torch.float16 if precision == "float16" else torch.float32
 
     @torch.inference_mode()
     def copy_tensor(self, tensorToCopy: torch.Tensor, tensorCopiedTo: torch.Tensor, stream: torch.Stream): # stream might be None
@@ -172,7 +104,6 @@ class TorchUtils:
     @torch.inference_mode()
     def frame_to_tensor(self, frame, stream: torch.Stream, device: torch.device, dtype: torch.dtype) -> torch.Tensor: # stream might be None
         with self.run_stream(stream):  # type: ignore
-             # ... (tensor creation and manipulation) ...
             frame = torch.frombuffer(
                     frame,
                     dtype=torch.uint16 if self.hdr_mode else torch.uint8,
@@ -195,10 +126,8 @@ class TorchUtils:
     
     @staticmethod
     def clear_cache():
-        if HAS_PYTORCH_CUDA:
+        if torch.cuda.is_available():
             torch.cuda.empty_cache()
-            torch.cuda.reset_max_memory_allocated()
-            torch.cuda.reset_max_memory_cached()
     
     @torch.inference_mode()
     def tensor_to_frame(self, frame: torch.Tensor, downscale: int = 1):
@@ -233,7 +162,6 @@ class TorchUtils:
     @staticmethod
     @torch.inference_mode()
     def np_to_tensor(arr: np.ndarray, device, dtype):
-        import torch
         return torch.from_numpy(arr).to(device=device, dtype=dtype).permute(2, 0, 1).unsqueeze(0)
 
     
