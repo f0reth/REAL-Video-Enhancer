@@ -198,6 +198,7 @@ class Render:
             height=self.height,
             start_time=start_time,
             end_time=end_time,
+            fps=self.fps,
             borderX=self.borderX,
             borderY=self.borderY,
             hdr_mode=hdr_mode,

@@ -30,6 +30,7 @@ class FFmpegRead(Buffer):
             height,
             start_time,
             end_time,
+            fps,
             borderX,
             borderY,
             hdr_mode,
@@ -49,6 +50,7 @@ class FFmpegRead(Buffer):
         self.height = height
         self.start_time = start_time
         self.end_time = end_time
+        self.fps = fps
         self.borderX = borderX
         self.borderY = borderY
         self.hdr_mode = hdr_mode
@@ -106,6 +108,9 @@ class FFmpegRead(Buffer):
             "rawvideo",
             "-s",
             f"{self.width}x{self.height}",
+            # Match the writer's rate; otherwise FFmpeg duplicates frames up to the nominal rate.
+            "-r",
+            str(self.fps),
             "-"
 
         ]
@@ -372,8 +377,6 @@ class FFmpegWrite(Buffer):
                 command += [
                     "-avoid_negative_ts",
                     "make_zero",
-                    "-max_interleave_delta",
-                    "0",
                     "-muxpreload",
                     "0",
                     "-muxdelay",

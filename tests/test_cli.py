@@ -18,6 +18,10 @@ class CLITests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.source = self.root / "source.mp4"
         self.source.write_bytes(b"video")
+        # Never read the real rve.toml: it could start an actual render.
+        config = patch("backend.config.DEFAULT_CONFIG", self.root / "rve.toml")
+        config.start()
+        self.addCleanup(config.stop)
 
     def parse(self, *args):
         app = HandleApplication.__new__(HandleApplication)
